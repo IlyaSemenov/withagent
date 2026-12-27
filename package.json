@@ -1,0 +1,74 @@
+{
+  "name": "withagent",
+  "version": "0.0.0",
+  "description": "Run Claude Code, Codex, OpenCode, and pi through a single CLI and TypeScript API.",
+  "keywords": [
+    "agent",
+    "ai",
+    "claude-code",
+    "cli",
+    "codex",
+    "coding-agent",
+    "opencode",
+    "pi",
+    "typescript"
+  ],
+  "homepage": "https://github.com/IlyaSemenov/withagent#readme",
+  "bugs": "https://github.com/IlyaSemenov/withagent/issues",
+  "license": "MIT",
+  "author": "Ilya Semenov",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IlyaSemenov/withagent.git"
+  },
+  "bin": {
+    "withagent": "./dist/cli.mjs"
+  },
+  "files": [
+    "README.md",
+    "REFERENCE.md",
+    "dist"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "types": "./dist/index.d.mts",
+  "exports": {
+    ".": "./dist/index.mjs",
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsdown",
+    "prepare": "lefthook install",
+    "release": "changesets-release",
+    "types": "bun check && bun check -p tests",
+    "test": "bun test",
+    "test:agents": "bun test --max-concurrency 8 ./tests/agents/real.agent-test.ts",
+    "test:package": "bun run build && bun test ./tests/package/consumer.package-test.ts",
+    "prepublishOnly": "bun run build",
+    "lint": "oxlint --fix && oxfmt",
+    "lint:check": "oxlint && oxfmt --check"
+  },
+  "devDependencies": {
+    "@arethetypeswrong/core": "^0.18.5",
+    "@changesets/cli": "^3.2.0",
+    "@ilyasemenov/oxc-config": "^0.1.3",
+    "@tsconfig/bun": "^1.0.12",
+    "@types/bun": "^1.5.0",
+    "changesets-release": "^2.4.2",
+    "npm-consumer": "^1.2.0",
+    "oxfmt": "^0.84.0",
+    "oxlint": "^1.99.0",
+    "publint": "^0.3.25",
+    "tsdown": "^0.23.13",
+    "typescript": "^7.1.2",
+    "typescript-6": "npm:typescript@6.0.3"
+  },
+  "engines": {
+    "bun": ">=1.5",
+    "node": ">=22.18"
+  },
+  "packageManager": "bun@1.5.0"
+}

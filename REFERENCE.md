@@ -1,0 +1,263 @@
+# withagent reference
+
+This document covers the details of the command and the API; start with the [README](README.md).
+
+## Command
+
+### Pass the prompt
+
+The prompt comes from the argument, from stdin, or from both:
+
+```sh
+withagent codex "Why does the build fail?"
+withagent codex < prompt.md
+git diff | withagent codex "Review this diff"
+```
+
+When you pass an argument, withagent also reads stdin to its end, unless it is a terminal.
+If a script needs only the argument, redirect stdin from `/dev/null`: an open pipe that nobody writes to would block the run.
+
+If a prompt might start with a dash, pass it through stdin so withagent does not mistake it for an option.
+
+### Use the output in a script
+
+With `--json`, stdout always gets one object, even when the run fails:
+
+```jsonc
+{ "ok": true, "agent": "codex", "sessionId": "…", "text": "…", "usage": { "inputTokens": 5120, "outputTokens": 340 } }
+{ "ok": false, "error": { "code": "timeout", "message": "…", "agent": "codex", "sessionId": "…", "partialText": "…" } }
+```
+
+On success, the object has the fields of the [result](#read-the-result) without `raw`.
+On failure, `error` has the [`code`](#handle-errors) and `message` and, when they are known, `agent`, `sessionId`, `partialText`, `stderr`, `exitCode`, and `signal`.
+
+With `--jsonl`, the last line is the same object plus `"type": "result"`, and the lines before it are [events](#follow-the-progress) without `raw`.
+
+The exit code tells the outcome in every output format:
+
+- `0`: the agent has answered, even if a timeout or a signal came just before the answer.
+- `1`: the run failed.
+- `2`: the command line is wrong, or the agent does not support an option.
+- `124`: the timeout has passed.
+- `130`, `143`: the run was stopped with SIGINT or SIGTERM.
+
+## Agent options
+
+Pass these options to `execute` or `createSession`, or as flags of the command; `env` is available only in code.
+
+The agent works in the current directory unless you pass `cwd`.
+
+### Choose the model
+
+Pass `model` and `effort` in the agent's own terms:
+
+| Agent      | `model`            | `effort`              |
+| ---------- | ------------------ | --------------------- |
+| `claude`   | Value of `--model` | Value of `--effort`   |
+| `codex`    | Model name         | Reasoning effort      |
+| `opencode` | `provider/model`   | Variant of the model  |
+| `pi`       | Value of `--model` | Value of `--thinking` |
+
+Without them, a new conversation uses the agent's configuration.
+Pass them again when you resume: without them, some agents restore those of the conversation, and others use their configuration.
+
+### Choose the executable
+
+To run another version of the agent or a wrapper script, pass `executable`, a name to find in `PATH` or a path:
+
+```ts
+await execute({
+  agent: "codex",
+  executable: "/opt/codex-nightly/bin/codex",
+  prompt: "Review the last commit.",
+})
+```
+
+A relative path starts from the current directory of your process, not from `cwd`.
+
+### Pass native options
+
+For everything else, pass arguments of the agent's command in `nativeArgs`, or after `--` in the shell:
+
+```sh
+withagent claude "Review the last commit" -- --add-dir ../shared
+```
+
+They can override what withagent sets, including the permissions.
+
+`env` adds environment variables to those of your process; `undefined` removes one.
+
+## Permissions
+
+Choose a mode in `permissions`:
+
+- `native`, the default: what your agent configuration allows.
+  What the agent would ask you about is denied, unless you [decide in code](#approve-actions).
+- `read-only`: the agent cannot change files in `cwd`, whatever your configuration allows.
+  For OpenCode and pi, the call fails with `unsupported`.
+- `full`: the agent does not ask for approval.
+  What your configuration explicitly forbids can stay forbidden.
+  pi, which never asks, also trusts the settings and extensions of the project in this mode.
+
+The exported `agents` object tells what each agent supports, such as `agents.pi.permissions`.
+
+### Limits of the read-only mode
+
+The mode uses the sandbox of the agent.
+It protects your files from the agent's initiative rather than from an attacker:
+
+- Commands still run and can use the network.
+- Your hooks still run.
+- Temporary directories may stay writable.
+
+The mode turns off MCP servers, because they run outside the sandbox.
+On Linux, the sandbox of Claude Code needs [its dependencies](https://code.claude.com/docs/en/sandboxing).
+
+### Approve actions
+
+To decide on what the agent asks about in the `native` mode, pass `onPermissionRequest`:
+
+```ts
+await execute({
+  agent: "claude",
+  prompt: "Run the tests and fix the failures.",
+  onPermissionRequest: ({ tool, description }) =>
+    tool === "Bash" && description === "npm test" ? "allow" : "deny",
+})
+```
+
+`tool` depends on the agent, such as `Bash` for Claude Code, and `command` or `file_change` for Codex.
+For approval requests of MCP tools in Codex, `tool` identifies only the server, as `mcp:<server>`, so a handler that checks only this name allows every tool of that server.
+After a denial, the agent continues without the action.
+
+Actions that your configuration of the agent allows by itself do not reach the handler; in the auto mode of Claude Code, these are the ones that its classifier approves.
+The automatic approval review of Codex is turned off when there is a handler.
+pi does not support this option.
+
+## Sessions
+
+A session runs one turn at a time; open several sessions to work in parallel.
+`session.state` is `idle`, `busy`, or `closed`.
+
+`session.close()` stops the agent and the processes that the agent started, such as a development server.
+A process that has detached itself from the agent, as daemons do, can survive.
+A command can also survive if the agent crashes or `ps` is unavailable, as in some minimal containers.
+
+If your process dies without closing the session, even from SIGKILL, the agent is stopped too, but a command that it was running can survive.
+
+Conversations stay in the agent's own storage, so you can resume one after its session is closed.
+
+## Read the result
+
+`execute` and `session.send` return the same result:
+
+```ts
+const result = await execute({ agent: "codex", prompt: "Review the last commit." })
+
+result.text // The final answer, without what the agent wrote between tool calls.
+result.sessionId // Pass it as `resume` to continue the conversation.
+result.usage // { inputTokens, outputTokens } of this turn, when the agent reports them.
+```
+
+`text` is empty when the agent completes the turn without a final message.
+The input tokens include those of the prompt cache, and the output tokens include reasoning.
+
+`result.raw` holds the agent's own record of the turn, with details such as cost; its shape depends on the agent and its version.
+It is `undefined` when an extension of pi has handled the prompt without the model.
+
+## Follow the progress
+
+Pass `onEvent` to `execute` or `session.send`:
+
+```ts
+await execute({
+  agent: "codex",
+  prompt: "Fix the failing test.",
+  onEvent(event) {
+    if (event.type === "text") process.stdout.write(event.text)
+    if (event.type === "tool_start") console.log(`\n> ${event.name}`)
+  },
+})
+```
+
+The events come in order, the first one is `session`, and none comes after the call settles:
+
+- `session`: the `sessionId`, known before the agent starts to work.
+  For a new conversation, the agent may not have saved it yet: if the agent stops right after this event, resuming can fail with `session_not_found`.
+- `text`: the next piece of a message; `messageId` tells messages apart.
+  Take the answer from the result, because the agent also writes messages while it works.
+- `reasoning`: the next piece of the model's reasoning, when the agent shows it.
+- `tool_start`, `tool_end`: a tool call, with the same `callId` in both.
+- `warning`: something that you may want to know, such as a denied action or a retried request.
+
+An error thrown in `onEvent` or `onPermissionRequest` cancels the turn, and the call fails even if the agent has already answered.
+withagent does not wait for an async `onEvent`: its rejection cancels the turn only while the turn is running, and is ignored later.
+
+## Stop a turn
+
+Pass `timeoutMs`, an abort `signal`, or both:
+
+```ts
+const controller = new AbortController()
+
+await execute({
+  agent: "codex",
+  prompt: "Refactor the parser.",
+  timeoutMs: 15 * 60_000,
+  signal: controller.signal,
+})
+```
+
+A turn has no timeout by default.
+Set one for unattended runs: Claude Code, for example, retries a request with wrong credentials for several minutes before it fails; withagent reports each retry as a `warning` event.
+
+The start of the agent is limited to one minute by default.
+Set `startupTimeoutMs` in `execute` or `createSession` to change this limit.
+
+What the limits cover depends on the call:
+
+- `execute`: the start of the agent and the turn.
+- `session.send`: the turn.
+- `createSession`: only the start of the agent; it takes `signal`, but not `timeoutMs`.
+- `--timeout` of the command, such as `90s`, `15m`, or `1h`: the wait for stdin and the whole run.
+
+The agent then gets a few seconds to stop, so the call can take longer than the timeout:
+
+- When the agent finishes the answer during this time, the call returns it instead of failing.
+- When the agent stops, the session accepts the next prompt.
+- When the agent does not stop, it is killed and the session closes; you can still resume the conversation.
+- When the agent turns out to have switched to another conversation, the session closes, and an answer from that conversation is not returned.
+
+## Handle errors
+
+Every failure is an `AgentError` with a `code`:
+
+```ts
+import { AgentError, execute } from "withagent"
+
+try {
+  await execute({ agent: "codex", prompt: "Review the last commit.", timeoutMs: 60_000 })
+} catch (error) {
+  if (error instanceof AgentError && error.code === "timeout")
+    console.log(error.sessionId, error.partialText)
+  else throw error
+}
+```
+
+| Code                | Meaning                                                                                                |
+| ------------------- | ------------------------------------------------------------------------------------------------------ |
+| `invalid_options`   | An option has a wrong value                                                                            |
+| `unsupported`       | The agent does not support an option                                                                   |
+| `agent_not_found`   | The agent's command is not found                                                                       |
+| `auth_required`     | The agent is not logged in, or its credentials are wrong                                               |
+| `session_not_found` | The conversation to resume is missing, or belongs to another directory (OpenCode, pi)                  |
+| `session_mismatch`  | The agent has switched to another conversation; the session is closed                                  |
+| `session_busy`      | Another turn of the session is running                                                                 |
+| `session_closed`    | The session was closed, or its agent has exited                                                        |
+| `timeout`           | The agent did not start, the turn did not complete, or the prompt of the command did not come, in time |
+| `cancelled`         | The `signal` was aborted, or a callback threw; see `cause`                                             |
+| `protocol_error`    | withagent does not understand the agent, whose version may be too new                                  |
+| `agent_failed`      | The agent reported another failure or exited; see `message` and `stderr`                               |
+
+When they are known, the error also has the `sessionId` to resume, the `partialText` written before the failure, and the end of the agent's `stderr`.
+In a session, `stderr` covers all the turns, so it can be about an earlier one.

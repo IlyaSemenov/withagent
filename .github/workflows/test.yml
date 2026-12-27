@@ -1,0 +1,50 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency: ${{ github.workflow }}-${{ github.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    # A release commit only versions a commit whose CI the release has waited for.
+    # A skipped job satisfies required status checks, unlike a skipped workflow.
+    if: ${{ !startsWith(github.event.head_commit.message, 'Release ') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup mise
+        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: 2026.12.20
+
+      - name: Install deps
+        run: bun install --frozen-lockfile
+
+      - name: Check lockfile duplicates
+        run: bun dedupe --check
+
+      - name: Lint package
+        run: bun run lint:check
+
+      - name: Build and test packed package
+        run: bun run test:package
+
+      - name: Test packed package on the minimum runtimes
+        run: mise exec node@22.18 bun@1.5.0 -- bun test ./tests/package/consumer.package-test.ts
+
+      - name: Typecheck package
+        run: bun run types
+
+      - name: Test package
+        run: bun run test
