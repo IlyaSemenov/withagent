@@ -1,6 +1,6 @@
 {
   "name": "withagent",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "description": "Run Claude Code, Codex, OpenCode, and pi through a single CLI and TypeScript API.",
   "keywords": [
     "agent",
