@@ -1,23 +1,10 @@
-import { realpath, stat } from "node:fs/promises"
 import { resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 
-import type {
-  Adapter,
-  AdapterOptions,
-  Connection,
-  CreateAdapter,
-  Turn,
-  TurnHost,
-  TurnOutcome,
-} from "./adapter.ts"
-import { createClaudeAdapter } from "./adapters/claude.ts"
-import { createCodexAdapter } from "./adapters/codex.ts"
-import { createOpenCodeAdapter } from "./adapters/opencode.ts"
-import { createPiAdapter } from "./adapters/pi.ts"
+import type { AdapterOptions, Connection, Turn, TurnHost, TurnOutcome } from "./adapter.ts"
+import { agentLauncher } from "./agent-launcher.ts"
 import { agents } from "./agents.ts"
 import { AgentError, type AgentErrorDetails, Failure, getErrorMessage } from "./error.ts"
-import { AgentProcess } from "./process/agent-process.ts"
 import type {
   AgentEvent,
   AgentName,
@@ -37,20 +24,68 @@ const INTERRUPT_GRACE_MS = 5_000
 const STARTUP_TIMEOUT_MESSAGE = "The agent did not start in time."
 const MAX_TIMEOUT_MS = 2 ** 31 - 1
 
-const adapterFactories: Record<AgentName, CreateAdapter> = {
-  claude: createClaudeAdapter,
-  codex: createCodexAdapter,
-  opencode: createOpenCodeAdapter,
-  pi: createPiAdapter,
+/** Starts agents for sessions, which know nothing about processes and protocols. */
+export interface AgentLauncher {
+  /** Returns the canonical path of a working directory; fails with `invalid_options` when an agent cannot work there. */
+  resolveDirectory(path: string): Promise<string>
+  /**
+   * Starts an agent; the caller owns it and must `stop` it.
+   * Must resolve as soon as the agent can be stopped, because no timeout or abort interrupts this call; `connect` waits until the agent is ready.
+   * When it rejects, it must have stopped what it started.
+   */
+  launch(request: LaunchRequest): Promise<RunningAgent>
+}
+
+/** Options for launching one agent. */
+export interface LaunchRequest {
+  agent: AgentName
+  options: AdapterOptions
+  /** Command to run instead of the one named after the agent. */
+  executable: string | undefined
+  /** Environment variables to add to those of the current process, or to remove with `undefined`. */
+  env: Record<string, string | undefined>
+}
+
+/** An agent that serves one session. */
+export interface RunningAgent {
+  readonly pid: number
+  /** The end of the agent's diagnostic output. */
+  readonly stderr: string
+  /** Resolves once the agent is gone; the reason is the failure of a turn that was running. */
+  readonly exited: Promise<Failure>
+  /** Opens the conversation; rejects when the agent refuses it or exits before that. */
+  connect(): Promise<Connection>
+  /**
+   * Stops the agent with what it started; `requestExit` asks the agent to exit in its own way first.
+   * Must not reject: the session also calls it after a failure and after the exit.
+   * The first call determines how the agent is stopped, and all calls must wait for the same cleanup.
+   */
+  stop(requestExit?: () => void): Promise<void>
 }
 
 /** Starts an agent and opens a conversation for several turns. Close the session to stop the agent. */
-export async function createSession(options: SessionOptions): Promise<Session> {
-  return openSession(readSessionOptions(options))
+export function createSession(options: SessionOptions): Promise<Session> {
+  return openSession(agentLauncher, options)
 }
 
 /** Runs one prompt and stops the agent. */
-export async function execute(options: ExecuteOptions): Promise<TurnResult> {
+export function execute(options: ExecuteOptions): Promise<TurnResult> {
+  return executePrompt(agentLauncher, options)
+}
+
+/** Implements `createSession` for any launcher. */
+export async function openSession(
+  launcher: AgentLauncher,
+  options: SessionOptions,
+): Promise<Session> {
+  return startSession(launcher, readSessionOptions(options))
+}
+
+/** Implements `execute` for any launcher. */
+export async function executePrompt(
+  launcher: AgentLauncher,
+  options: ExecuteOptions,
+): Promise<TurnResult> {
   const { prompt, timeoutMs, onEvent } = readOptions(options, ({ prompt, timeoutMs, onEvent }) => ({
     prompt,
     timeoutMs,
@@ -70,7 +105,7 @@ export async function execute(options: ExecuteOptions): Promise<TurnResult> {
     timeoutMs ?? Infinity,
     sessionOptions.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS,
   )
-  const session = await openSession({ ...sessionOptions, startupTimeoutMs })
+  const session = await startSession(launcher, { ...sessionOptions, startupTimeoutMs })
   try {
     const remainingMs =
       timeoutMs === undefined ? undefined : timeoutMs - (performance.now() - startedAt)
@@ -143,7 +178,10 @@ function readSessionOptions(options: SessionOptions): SessionOptionsCopy {
   )
 }
 
-async function openSession(options: SessionOptionsCopy): Promise<AgentSession> {
+async function startSession(
+  launcher: AgentLauncher,
+  options: SessionOptionsCopy,
+): Promise<AgentSession> {
   const {
     agent,
     resume,
@@ -151,7 +189,7 @@ async function openSession(options: SessionOptionsCopy): Promise<AgentSession> {
     onPermissionRequest,
     startupTimeoutMs = DEFAULT_STARTUP_TIMEOUT_MS,
   } = options
-  let agentProcess: AgentProcess | undefined
+  let runningAgent: RunningAgent | undefined
   let release: (() => void) | undefined
   try {
     checkTimeout("startupTimeoutMs", startupTimeoutMs)
@@ -162,42 +200,29 @@ async function openSession(options: SessionOptionsCopy): Promise<AgentSession> {
       timeoutMessage: STARTUP_TIMEOUT_MESSAGE,
     })
     const executable = resolveExecutable(options.executable)
-    const adapterOptions = await stop.race(resolveOptions(options))
+    const adapterOptions = await stop.race(resolveOptions(launcher, options))
 
-    const adapter = adapterFactories[agent](adapterOptions)
-    // Wait for the process even after a stop is requested, so that it can be stopped.
-    const command = { ...adapter.command, ...(executable !== undefined && { command: executable }) }
-    const startedProcess: AgentProcess = await AgentProcess.start(command, {
-      cwd: adapterOptions.cwd,
+    // Wait for the launch to finish even after a stop is requested, so that the agent can be stopped.
+    runningAgent = await launcher.launch({
+      agent,
+      options: adapterOptions,
+      executable,
       env: options.env ?? {},
-      onLine: line => adapter.onLine(line, startedProcess),
     })
-    agentProcess = startedProcess
     if (stop.failure) throw stop.failure
 
-    const exited = startedProcess.exited.then(failure => {
-      throw explainExit(adapter, startedProcess, failure)
-    })
-    const connection = await stop.race(Promise.race([adapter.connect(startedProcess), exited]))
+    const connection = await stop.race(runningAgent.connect())
     // Adapters read the ID from a record of the agent without checking it.
     if (typeof connection.sessionId !== "string" || connection.sessionId === "")
       throw new Failure("protocol_error", "The agent did not report a session ID.")
     const access = { permissions: adapterOptions.permissions, onPermissionRequest }
-    return new AgentSession(agent, access, startedProcess, connection)
+    return new AgentSession(agent, access, runningAgent, connection)
   } catch (error) {
-    await agentProcess?.stop()
-    throw toAgentError(error, { agent, sessionId: resume, stderr: agentProcess?.stderr })
+    await runningAgent?.stop()
+    throw toAgentError(error, { agent, sessionId: resume, stderr: runningAgent?.stderr })
   } finally {
     release?.()
   }
-}
-
-function explainExit(adapter: Adapter, agentProcess: AgentProcess, failure: Failure): Failure {
-  const explanation =
-    failure.code === "agent_failed" ? adapter.explainExit?.(agentProcess.stderr) : undefined
-  return explanation
-    ? new Failure(explanation.code, explanation.message, { cause: failure })
-    : failure
 }
 
 /** How the session answers the approval requests of the agent. */
@@ -211,7 +236,7 @@ class AgentSession implements Session {
   readonly id: string
   readonly pid: number
   readonly #access: SessionAccess
-  readonly #process: AgentProcess
+  readonly #runningAgent: RunningAgent
   readonly #connection: Connection
   #turn: StopRequest | undefined
   /** Ends the running turn when the agent exits. */
@@ -221,20 +246,20 @@ class AgentSession implements Session {
   constructor(
     agent: AgentName,
     access: SessionAccess,
-    agentProcess: AgentProcess,
+    runningAgent: RunningAgent,
     connection: Connection,
   ) {
     this.agent = agent
     this.id = connection.sessionId
-    this.pid = agentProcess.pid
+    this.pid = runningAgent.pid
     this.#access = access
-    this.#process = agentProcess
+    this.#runningAgent = runningAgent
     this.#connection = connection
     // The only listener of the session: one for each turn would keep the results of all turns until the agent exits.
-    void agentProcess.exited.then(failure => {
+    void runningAgent.exited.then(failure => {
       this.#isClosed = true
       this.#onExit?.(failure)
-      return agentProcess.stop()
+      return runningAgent.stop()
     })
   }
 
@@ -291,7 +316,7 @@ class AgentSession implements Session {
         agent: this.agent,
         sessionId: this.id,
         partialText: partialText.toString(),
-        stderr: this.#process.stderr,
+        stderr: this.#runningAgent.stderr,
       })
     } finally {
       release?.()
@@ -309,7 +334,7 @@ class AgentSession implements Session {
       discardsAnswer: true,
     })
     // A busy agent would first finish its turn, so it gets a signal at once.
-    await this.#process.stop(wasBusy ? undefined : () => this.#connection.requestExit())
+    await this.#runningAgent.stop(wasBusy ? undefined : () => this.#connection.requestExit())
   }
 
   [Symbol.asyncDispose](): Promise<void> {
@@ -492,7 +517,10 @@ async function settleWithin<T>(
   return result
 }
 
-async function resolveOptions(options: SessionOptions): Promise<AdapterOptions> {
+async function resolveOptions(
+  launcher: AgentLauncher,
+  options: SessionOptions,
+): Promise<AdapterOptions> {
   const { agent, resume, permissions = "native" } = options
   if (!Object.hasOwn(agents, agent)) {
     throw new Failure(
@@ -523,7 +551,7 @@ async function resolveOptions(options: SessionOptions): Promise<AdapterOptions> 
     )
   }
   return {
-    cwd: await resolveDirectory(options.cwd ?? process.cwd()),
+    cwd: await launcher.resolveDirectory(options.cwd ?? process.cwd()),
     resume,
     model: options.model,
     effort: options.effort,
@@ -539,20 +567,6 @@ function resolveExecutable(executable: string | undefined): string | undefined {
   if (typeof executable !== "string" || executable === "")
     throw new Failure("invalid_options", "`executable` is not a command.")
   return executable.includes("/") ? resolve(executable) : executable
-}
-
-async function resolveDirectory(path: string): Promise<string> {
-  try {
-    const directory = await realpath(path)
-    if ((await stat(directory)).isDirectory()) return directory
-  } catch (error) {
-    throw new Failure(
-      "invalid_options",
-      `Cannot use the working directory '${path}': ${getErrorMessage(error)}`,
-      { cause: error },
-    )
-  }
-  throw new Failure("invalid_options", `The working directory '${path}' is not a directory.`)
 }
 
 function checkPrompt(prompt: unknown): void {

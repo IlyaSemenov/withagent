@@ -20,7 +20,9 @@ export type CreateAdapter = (options: AdapterOptions) => Adapter
 
 /**
  * Speaks the protocol of one agent.
- * An adapter rejects with a `Failure` what the agent reports; the session handles deadlines, cancellation, and the exit of the process, so an adapter may leave its promises pending then.
+ * An adapter rejects with a `Failure` what the agent reports.
+ * The session handles deadlines and cancellation; the launcher handles the exit of the process while the conversation opens, and the session handles it afterwards.
+ * The adapter may leave its promises pending in these cases.
  */
 export interface Adapter {
   command: AgentCommand

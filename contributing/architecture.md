@@ -8,14 +8,17 @@ Decisions weigh the alternatives to [one options object](decisions/api/one-optio
 - `src/cli/` turns the command line into one call of `execute` and prints its events and result.
 - `src/session.ts` implements `createSession` and `execute` for every agent: it validates options, enforces deadlines and cancellation, calls the user's callbacks, and turns failures into `AgentError`.
   `execute` opens a session, sends one prompt, and closes the session, so that both calls share all behavior.
+- `src/agent-launcher.ts` checks the working directory, starts the process of an agent, and connects it to its adapter.
 - `src/adapters/` holds an adapter for each agent, which knows its command line and protocol and nothing about deadlines, callbacks, or other agents.
 - `src/process/` starts the process, splits its output into lines, and stops the process with what it started, as far as it can be found.
 
-The interface between the session and the adapters is `src/adapter.ts`.
+`createSession` and `execute` pass the launcher to the session logic, which knows only its interface, `AgentLauncher` in `src/session.ts`.
+The interface between the session, the launcher, and the adapters is `src/adapter.ts`.
+
 To add an agent:
 
 1. Add its name to `AgentName` in `src/types.ts` and its capabilities to `src/agents.ts`.
-2. Implement `CreateAdapter` in `src/adapters/`, register it in `src/session.ts`, and describe its protocol in `contributing/architecture/agent-protocols/`.
+2. Implement `CreateAdapter` in `src/adapters/`, register it in `src/agent-launcher.ts`, and describe its protocol in `contributing/architecture/agent-protocols/`.
 3. Add its fake to `tests/fake-agent/`, register the fake in `main.ts` there, and add the setup of the real agent to `tests/agents/real.agent-test.ts`.
 4. Add it wherever the [user documentation](conventions/documentation/user-documentation.md) lists or compares the agents.
 
@@ -31,7 +34,7 @@ To add an agent:
 - An adapter must settle `Turn.outcome` only when the agent is ready for the next prompt.
   An agent that exits before that fails the turn, unless the adapter settles a complete answer in `Turn.onExit`, which is not called after a broken protocol.
   The session still discards such an answer when `close()` has caused the exit.
-- A turn must not subscribe to a promise that lives as long as the session, such as `AgentProcess.exited`: the subscription would keep the result of the turn in memory until the agent exits.
+- A turn must not subscribe to a promise that lives as long as the session, such as `RunningAgent.exited`: the subscription would keep the result of the turn in memory until the agent exits.
 - Anything that an adapter throws while it reads the output stops the agent with `protocol_error`: after an unread record, the end of the turn may never be recognized.
 - An adapter must answer every question of the agent, such as an approval request or a dialog, because the agent waits for the answer.
   Run the asynchronous handling of a message through `AgentProcess.failOnError`, which stops the agent when the answer cannot be delivered.
