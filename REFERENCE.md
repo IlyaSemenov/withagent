@@ -261,3 +261,86 @@ try {
 
 When they are known, the error also has the `sessionId` to resume, the `partialText` written before the failure, and the end of the agent's `stderr`.
 In a session, `stderr` covers all the turns, so it can be about an earlier one.
+
+## Test your application
+
+To test your application without starting agents, let it accept `createSession` or `execute` as a parameter, and pass the function that `createTestAgents()` returns:
+
+```ts
+import { createTestAgents } from "withagent/testing"
+
+test("asks again when the review is not JSON", async () => {
+  const agents = createTestAgents({
+    respond: ({ turn }) => (turn === 1 ? "Looks good!" : '{"verdict":"approve"}'),
+  })
+
+  const review = await reviewChanges({ createSession: agents.createSession })
+
+  expect(review.verdict).toBe("approve")
+  expect(agents.sessions[0]?.options.permissions).toBe("read-only")
+  expect(agents.sessions[0]?.prompts).toHaveLength(2)
+  expect(agents.sessions[0]?.state).toBe("closed")
+})
+```
+
+`respond` gets the `prompt`, its number in the session as `turn`, the `agent`, the `sessionId`, and the `options` of the session.
+It returns the text of the answer, or an object with `text` and, optionally, `usage` and `raw`.
+
+`sessions` lists the sessions in the order of their opening, including those of `execute`.
+Call `reset()` to forget them when several tests share the agents.
+
+The session itself is the real one, so timeouts, cancellation, approvals, and the `permissions` that an agent supports work as usual.
+The values of `resume`, `model`, `effort`, `nativeArgs`, `executable`, and `cwd` are not checked against a real agent or your system.
+
+### Test a failure
+
+Throw an `AgentError` from `respond` to fail a turn.
+Throw it from `onOpen` to keep a session from opening:
+
+```ts
+const agents = createTestAgents({
+  onOpen({ resume }) {
+    if (resume) throw new AgentError("session_not_found", "The conversation is missing.")
+  },
+  respond() {
+    throw new AgentError("agent_failed", "The model is overloaded.", { stderr: "HTTP 529" })
+  },
+})
+```
+
+The session adds its details, such as `sessionId`, to the error.
+A session from `createSession` stays open after a failed turn, unless the code is `session_closed`, `session_mismatch`, or `protocol_error`, or the error has an `exitCode` or a `signal`, as when an agent exits.
+If `onOpen` fails or times out, `sessions` contains a closed session; a call rejected because of its options leaves none.
+Any other error that `respond` throws, such as a failed assertion, reaches the application as the `cause` of a `protocol_error`.
+
+To test a timeout, return a promise that never settles from `respond`, and let your application pass a short `timeoutMs`.
+
+### Test progress and approvals
+
+The second argument of `respond` lets the agent act before it answers:
+
+```ts
+const agents = createTestAgents({
+  async respond(_, { emit, requestPermission }) {
+    emit({ type: "reasoning", text: "The tests must pass first." })
+    const decision = await requestPermission({ tool: "Bash", description: "npm test" })
+    return decision === "allow" ? "All tests pass." : "I could not run the tests."
+  },
+})
+```
+
+If `respond` emits no `text` events, the agent emits one with the answer, or with the `partialText` of the error, unless that text is empty.
+
+### Test an answer after the timeout
+
+A stopped turn ends without waiting for `respond`, and what `respond` does later has no effect.
+To simulate an agent that [finishes its answer while it is being stopped](#stop-a-turn), resolve the promise in an `abort` listener:
+
+```ts
+const agents = createTestAgents({
+  respond: (_, { signal }) =>
+    new Promise(resolve => {
+      signal.addEventListener("abort", () => resolve("Done"))
+    }),
+})
+```

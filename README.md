@@ -106,3 +106,4 @@ Pass `permissions` to change that:
 - [Progress](REFERENCE.md#follow-the-progress): messages and tool calls while the agent works.
 - [Timeouts and cancellation](REFERENCE.md#stop-a-turn).
 - [Errors](REFERENCE.md#handle-errors).
+- [Testing](REFERENCE.md#test-your-application): test your application without starting agents.

@@ -44,6 +44,8 @@ export interface LaunchRequest {
   executable: string | undefined
   /** Environment variables to add to those of the current process, or to remove with `undefined`. */
   env: Record<string, string | undefined>
+  /** A copy of what the caller passed, for a launcher that records it. */
+  sessionOptions: SessionOptions
 }
 
 /** An agent that serves one session. */
@@ -55,6 +57,8 @@ export interface RunningAgent {
   readonly exited: Promise<Failure>
   /** Opens the conversation; rejects when the agent refuses it or exits before that. */
   connect(): Promise<Connection>
+  /** Called with the session once it is open. */
+  onSession?(session: Session): void
   /**
    * Stops the agent with what it started; `requestExit` asks the agent to exit in its own way first.
    * Must not reject: the session also calls it after a failure and after the exit.
@@ -101,11 +105,8 @@ export async function executePrompt(
   } catch (error) {
     throw toAgentError(error, { agent })
   }
-  const startupTimeoutMs = Math.min(
-    timeoutMs ?? Infinity,
-    sessionOptions.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS,
-  )
-  const session = await startSession(launcher, { ...sessionOptions, startupTimeoutMs })
+  const startupTimeoutMs = Math.min(timeoutMs ?? Infinity, getStartupTimeoutMs(sessionOptions))
+  const session = await startSession(launcher, sessionOptions, startupTimeoutMs)
   try {
     const remainingMs =
       timeoutMs === undefined ? undefined : timeoutMs - (performance.now() - startedAt)
@@ -178,17 +179,19 @@ function readSessionOptions(options: SessionOptions): SessionOptionsCopy {
   )
 }
 
+/** Applies the default only to `undefined`, so that validation rejects `null`. */
+function getStartupTimeoutMs({
+  startupTimeoutMs = DEFAULT_STARTUP_TIMEOUT_MS,
+}: SessionOptions): number {
+  return startupTimeoutMs
+}
+
 async function startSession(
   launcher: AgentLauncher,
   options: SessionOptionsCopy,
+  startupTimeoutMs = getStartupTimeoutMs(options),
 ): Promise<AgentSession> {
-  const {
-    agent,
-    resume,
-    signal,
-    onPermissionRequest,
-    startupTimeoutMs = DEFAULT_STARTUP_TIMEOUT_MS,
-  } = options
+  const { agent, resume, signal, onPermissionRequest } = options
   let runningAgent: RunningAgent | undefined
   let release: (() => void) | undefined
   try {
@@ -208,6 +211,7 @@ async function startSession(
       options: adapterOptions,
       executable,
       env: options.env ?? {},
+      sessionOptions: options,
     })
     if (stop.failure) throw stop.failure
 
@@ -216,7 +220,9 @@ async function startSession(
     if (typeof connection.sessionId !== "string" || connection.sessionId === "")
       throw new Failure("protocol_error", "The agent did not report a session ID.")
     const access = { permissions: adapterOptions.permissions, onPermissionRequest }
-    return new AgentSession(agent, access, runningAgent, connection)
+    const session = new AgentSession(agent, access, runningAgent, connection)
+    runningAgent.onSession?.(session)
+    return session
   } catch (error) {
     await runningAgent?.stop()
     throw toAgentError(error, { agent, sessionId: resume, stderr: runningAgent?.stderr })

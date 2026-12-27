@@ -2,7 +2,8 @@
   "extends": "../tsconfig",
   "compilerOptions": {
     "paths": {
-      "withagent": ["../src"]
+      "withagent": ["../src"],
+      "withagent/testing": ["../src/testing.ts"]
     }
   },
   "include": ["**/*.ts"],

@@ -90,6 +90,7 @@ describe("options", () => {
     ["a session ID that looks like an option", { resume: "--continue" }, "invalid_options"],
     ["a timeout of zero", { timeoutMs: 0 }, "invalid_options"],
     ["a timeout over the limit", { timeoutMs: 2_147_483_648 }, "invalid_options"],
+    ["a startup timeout of null", { startupTimeoutMs: null }, "invalid_options"],
     ["an empty prompt", { prompt: " " }, "invalid_options"],
     ["an empty executable", { executable: "" }, "invalid_options"],
     [
@@ -109,6 +110,13 @@ describe("options", () => {
       typeof execute
     >[0]
     expect(await catchError(execute(options))).toMatchObject({ name: "AgentError", code })
+  })
+
+  test.concurrent("rejects a startup timeout of null in a session", async () => {
+    const options = { ...base, startupTimeoutMs: null } as unknown as Parameters<
+      typeof createSession
+    >[0]
+    expect(await catchError(createSession(options))).toMatchObject({ code: "invalid_options" })
   })
 })
 

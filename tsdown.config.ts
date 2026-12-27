@@ -1,10 +1,10 @@
 import { defineConfig } from "tsdown"
 
 export default defineConfig({
-  entry: ["src/index.ts", "src/cli.ts"],
+  entry: ["src/index.ts", "src/testing.ts", "src/cli.ts"],
   format: "esm",
   platform: "node",
-  dts: { entry: ["src/index.ts"] },
+  dts: { entry: ["src/index.ts", "src/testing.ts"] },
   exports: {
     exclude: ["cli"],
     bin: "./src/cli.ts",

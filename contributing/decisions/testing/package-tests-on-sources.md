@@ -6,14 +6,17 @@ The tests in `tests/` import the package by its name, `withagent`, and the test 
 {
   "compilerOptions": {
     "paths": {
-      "withagent": ["../src"]
+      "withagent": ["../src"],
+      "withagent/testing": ["../src/testing.ts"]
     }
   }
 }
 ```
 
-So the tests see only what `src/index.ts` exports and run without a build.
-The package test, `tests/package/consumer.package-test.ts`, which the `test:package` script runs after the build, checks the packed package instead: a consumer project that installs it emits the declarations of its modules, type-checks them with the pinned and the minimum TypeScript, and runs on Node.js.
+So the tests see only what the entry points export and run without a build.
+The package test, `tests/package/consumer.package-test.ts`, which the `test:package` script runs after the build, checks the packed package instead.
+It installs the package in a consumer project and runs that project on Node.js and Bun.
+For each entry point, it emits the declarations of a consumer module in a separate TypeScript program and type-checks them with the pinned and the minimum TypeScript.
 publint and attw of the build check `package.json` and the resolution of the declarations.
 
 The alternatives:
