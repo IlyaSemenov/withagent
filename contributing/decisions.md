@@ -4,6 +4,8 @@
 
 - [One options object](decisions/api/one-options-object.md): `createSession({ agent, resume })` rather than `resumeSession` or typed options of each agent.
 - [Permission modes](decisions/api/permission-modes.md): three named modes rather than separate settings of the file system, the network, and approvals.
+- [Isolated sessions](decisions/api/isolated-sessions.md): one option `isolated` rather than separate settings for tools, configuration, and history.
+- [Structured output](decisions/api/structured-output.md): a schema of the session that the agent enforces rather than a schema per turn or a check in withagent.
 - [Progress through a callback](decisions/api/progress-through-a-callback.md): `onEvent` and a promise of the result rather than an async iterable.
 
 ## Agents

@@ -4,7 +4,7 @@ import { createServer, type ServerResponse } from "node:http"
 import type { AddressInfo } from "node:net"
 import { setTimeout as delay } from "node:timers/promises"
 
-import { findDirective } from "./directives.ts"
+import { findDirective, splitAnswers } from "./directives.ts"
 
 const STALL_MS = 30_000
 
@@ -12,6 +12,8 @@ const STALL_MS = 30_000
 interface Reply {
   text: string
   command?: string
+  /** The text is a structured answer, for which Claude Code gives the model a tool. */
+  isStructured?: boolean
   stalls?: boolean
 }
 
@@ -41,12 +43,20 @@ const errorReplies: Record<string, ErrorReply> = {
 /** A running server of the fake model. */
 export interface ModelServer {
   url: string
+  /** Number of requests to the model. */
+  readonly replies: number
   close(): void
 }
 
-/** Starts a server with the APIs of all providers on a free port. */
-export async function startModelServer(): Promise<ModelServer> {
+/** Starts a server with the APIs of all providers on a free port; with a key, it rejects the requests that do not have it. */
+export async function startModelServer(key?: string): Promise<ModelServer> {
+  let replies = 0
   const server = createServer(async (request, response) => {
+    // Codex first tries a WebSocket; after this status, it goes on to HTTP at once.
+    if (request.headers.upgrade !== undefined) {
+      response.writeHead(426).end()
+      return
+    }
     let text = ""
     for await (const chunk of request) text += chunk
     const path = (request.url ?? "").split("?")[0] as string
@@ -58,10 +68,17 @@ export async function startModelServer(): Promise<ModelServer> {
         .end('{"data":[],"models":[]}')
       return
     }
-    const reply = createReply({
-      ...api.read(body),
-      settings: `${body.model} ${api.readEffort(body)}`,
-    })
+    replies += 1
+    const isAuthorized = key === undefined || request.headers.authorization === `Bearer ${key}`
+    const reply = isAuthorized
+      ? createReply({
+          ...api.read(body),
+          settings: `${body.model} ${api.readEffort(body)}`,
+          context: describeContext(body),
+          instructions: readInstructions(body),
+          schema: api.readSchema(body),
+        })
+      : (errorReplies.FAIL_AUTH as ErrorReply)
     if ("status" in reply) {
       const { status, ...error } = reply
       response.writeHead(status, { "content-type": "application/json" })
@@ -75,6 +92,9 @@ export async function startModelServer(): Promise<ModelServer> {
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
   return {
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    get replies() {
+      return replies
+    },
     close() {
       server.closeAllConnections()
       server.close()
@@ -85,23 +105,58 @@ export async function startModelServer(): Promise<ModelServer> {
 interface Conversation {
   /** Output of the tool, when the request continues a turn after it. */
   toolOutput: string | undefined
-  /** User messages after the last answer; agents add context to the prompt in messages of its own. */
+  /** The last prompt with a directive, and the user messages after it; agents add context to the prompt in messages of their own. */
   prompt: string
   /** Number of prompts in the conversation. */
   turns: number
+  /** Number of replies that the model has already given to the last prompt. */
+  replies: number
+}
+
+/** Lists the names of the tools that the model is offered, and the words that start with `CANARY_` anywhere in the request. */
+function describeContext(body: any): string {
+  const tools = (body.tools ?? []).map((tool: any) => tool.function?.name ?? tool.name ?? tool.type)
+  const canaries = new Set(JSON.stringify(body).match(/CANARY_[A-Z_]+/g))
+  return `tools: ${tools.join(" ") || "none"}; canaries: ${[...canaries].sort().join(" ") || "none"}`
+}
+
+/** Reads what the model is told outside the messages of the user, wherever the API has it. */
+function readInstructions({ system, instructions, messages, input }: any): string {
+  const rest = [...(messages ?? []), ...(Array.isArray(input) ? input : [])]
+    .filter(({ role }) => role === "system" || role === "developer")
+    .map(({ content }) => readContent(content))
+  return [readContent(system), instructions ?? "", ...rest].join("\n")
 }
 
 function createReply({
   toolOutput,
   prompt,
   turns,
+  replies,
   settings,
-}: Conversation & { settings: string }): Reply | ErrorReply {
-  if (toolOutput !== undefined) return { text: `tool said: ${toolOutput}` }
+  context,
+  instructions,
+  schema,
+}: Conversation & {
+  settings: string
+  context: string
+  instructions: string
+  schema: object | undefined
+}): Reply | ErrorReply {
   const directive = findDirective(prompt)
+  if (directive?.name === "JSON") {
+    if (!schema) return { text: "no schema" }
+    const answers = splitAnswers(directive.argument)
+    return { text: answers[Math.min(replies, answers.length - 1)] as string, isStructured: true }
+  }
+  if (directive?.name === "SCHEMA")
+    return { text: JSON.stringify({ schema }), isStructured: schema !== undefined }
+  if (toolOutput !== undefined) return { text: `tool said: ${toolOutput}` }
   const error = directive && errorReplies[directive.name]
   if (error) return error
   if (directive?.name === "SETTINGS") return { text: settings }
+  if (directive?.name === "CONTEXT") return { text: context }
+  if (directive?.name === "INSTRUCTIONS") return { text: instructions }
   if (directive?.name === "RUN") return { text: "let me run it", command: directive.argument }
   return {
     text: `answer #${turns} ${directive?.argument ?? ""}`.trim(),
@@ -120,10 +175,13 @@ function readConversation(messages: any[], toolOutput: string | undefined): Conv
   const userTexts = messages.map(message =>
     message.role === "user" ? readContent(message.content) : "",
   )
+  const lastPrompt = userTexts.findLastIndex(text => findDirective(text))
   return {
     toolOutput,
-    prompt: userTexts.slice(lastAnswer + 1).join("\n"),
+    // A reply to a tool call or to a remark of the agent still answers the last prompt.
+    prompt: userTexts.slice(Math.min(lastPrompt, lastAnswer + 1)).join("\n"),
     turns: userTexts.filter(text => findDirective(text)).length,
+    replies: messages.slice(lastPrompt + 1).filter(({ role }) => role === "assistant").length,
   }
 }
 
@@ -142,8 +200,14 @@ function createId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replaceAll("-", "")}`
 }
 
+/** The tool through which Claude Code gets a structured answer. */
+const OUTPUT_TOOL = "StructuredOutput"
+
 const anthropicMessages = {
   readEffort: (body: any): unknown => body.output_config?.effort,
+
+  readSchema: ({ tools = [] }: any): object | undefined =>
+    tools.find(({ name }: any) => name === OUTPUT_TOOL)?.input_schema,
 
   read({ messages }: any): Conversation {
     const results = messages.at(-1).content
@@ -154,6 +218,7 @@ const anthropicMessages = {
   },
 
   async write(response: ServerResponse, reply: Reply, { model }: any) {
+    const usesOutputTool = reply.isStructured === true
     const usage = { input_tokens: 10, output_tokens: 1 }
     const message = {
       id: createId("msg"),
@@ -170,18 +235,21 @@ const anthropicMessages = {
       index: 0,
       content_block: { type: "text", text: "" },
     })
-    await writeText(reply, text =>
+    await writeText(usesOutputTool ? { text: "let me answer" } : reply, text =>
       writeEvent(response, "content_block_delta", {
         index: 0,
         delta: { type: "text_delta", text },
       }),
     )
     writeEvent(response, "content_block_stop", { index: 0 })
-    if (reply.command !== undefined) {
-      const input = JSON.stringify({ command: reply.command, description: "Run the test command" })
+    const usesTool = usesOutputTool || reply.command !== undefined
+    if (usesTool) {
+      const [name, input] = usesOutputTool
+        ? [OUTPUT_TOOL, reply.text]
+        : ["Bash", JSON.stringify({ command: reply.command, description: "Run the test command" })]
       writeEvent(response, "content_block_start", {
         index: 1,
-        content_block: { type: "tool_use", id: createId("toolu"), name: "Bash", input: {} },
+        content_block: { type: "tool_use", id: createId("toolu"), name, input: {} },
       })
       writeEvent(response, "content_block_delta", {
         index: 1,
@@ -189,7 +257,7 @@ const anthropicMessages = {
       })
       writeEvent(response, "content_block_stop", { index: 1 })
     }
-    const stopReason = reply.command === undefined ? "end_turn" : "tool_use"
+    const stopReason = usesTool ? "tool_use" : "end_turn"
     writeEvent(response, "message_delta", {
       delta: { stop_reason: stopReason, stop_sequence: null },
       usage: { output_tokens: 7 },
@@ -200,6 +268,9 @@ const anthropicMessages = {
 
 const openaiResponses = {
   readEffort: (body: any): unknown => body.reasoning?.effort,
+
+  readSchema: ({ text }: any): object | undefined =>
+    text?.format?.type === "json_schema" && text.format.strict ? text.format.schema : undefined,
 
   read({ input }: any): Conversation {
     const last = input.at(-1)
@@ -263,6 +334,8 @@ const openaiResponses = {
 const openaiCompletions = {
   readEffort: (body: any): unknown => body.reasoning_effort,
 
+  readSchema: () => undefined,
+
   read({ messages }: any): Conversation {
     const last = messages.at(-1)
     return readConversation(messages, last.role === "tool" ? readContent(last.content) : undefined)
@@ -279,10 +352,8 @@ const openaiCompletions = {
     write({ role: "assistant", content: "" })
     await writeText(reply, content => write({ content }))
     if (reply.command !== undefined) {
-      const call = {
-        name: "bash",
-        arguments: JSON.stringify({ command: reply.command, description: "Run the test command" }),
-      }
+      const args = JSON.stringify({ command: reply.command, description: "Run the test command" })
+      const call = { name: "bash", arguments: args }
       write({ tool_calls: [{ index: 0, id: createId("call"), type: "function", function: call }] })
     }
     const usage = { prompt_tokens: 10, completion_tokens: 7, total_tokens: 17 }

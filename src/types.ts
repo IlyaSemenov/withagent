@@ -50,13 +50,15 @@ export interface TokenUsage {
   outputTokens: number
 }
 
-/** A completed turn. */
-export interface TurnResult {
+/** A completed turn; `Output` is the type of the answer for an `outputSchema`. */
+export interface TurnResult<Output = unknown> {
   agent: AgentName
-  /** Pass it as `resume` to continue the conversation later, even from another process. */
+  /** Pass it as `resume` to continue the conversation later, even from another process, unless the session is `isolated`. */
   sessionId: string
   /** The final answer, without the messages that the agent wrote between tool calls. */
   text: string
+  /** The answer parsed from JSON, when the session has an `outputSchema`, and `undefined` otherwise; `text` is the same answer as JSON. */
+  output: Output
   /** Tokens spent on this turn, when the agent reports them. */
   usage?: TokenUsage
   /** The native record that completed the turn, with agent-specific details such as cost; `undefined` when an extension of pi has handled the prompt without the model. */
@@ -81,6 +83,22 @@ export interface SessionOptions {
   onPermissionRequest?:
     | ((request: PermissionRequest) => PermissionDecision | Promise<PermissionDecision>)
     | undefined
+  // contributing/decisions/api/isolated-sessions.md weighs separate settings against this option.
+  /**
+   * Uses the agent as a language model: it has no tools, ignores the instructions and the extensions of the user and the project, and does not save the conversation.
+   * The login and the model of the user stay.
+   * Cannot be combined with `resume`, `permissions`, and `onPermissionRequest`.
+   */
+  isolated?: boolean | undefined
+  /** Instructions for the model in an `isolated` session, which has none by default. */
+  systemPrompt?: string | undefined
+  // contributing/decisions/api/structured-output.md weighs a schema for each turn and other ways to get a structured answer.
+  /**
+   * JSON Schema of every answer of the session, with an object at the root; the result then has the parsed answer as `output`.
+   * Only the agents that can enforce a schema support it.
+   * `output` gets its type from a schema that is written in the call or declared `as const`.
+   */
+  outputSchema?: object | undefined
   /** Command to run instead of the one named after the agent: a name to find in `PATH`, or a path, relative to the current directory. */
   executable?: string | undefined
   /** Environment variables to add to those of the current process, or to remove with `undefined`. */
@@ -110,16 +128,16 @@ export type ExecuteOptions = SessionOptions & TurnOptions & { prompt: string }
 /** `busy` while a turn is running, and `closed` after `close()` or once the agent's process is gone. */
 export type SessionState = "idle" | "busy" | "closed"
 
-/** A conversation with a running agent. */
-export interface Session extends AsyncDisposable {
+/** A conversation with a running agent; `Output` is the type of its answers for an `outputSchema`. */
+export interface Session<Output = unknown> extends AsyncDisposable {
   readonly agent: AgentName
-  /** ID of the conversation in the agent's own storage. */
+  /** ID of the conversation in the agent's own storage, where an `isolated` session leaves nothing. */
   readonly id: string
   /** Process ID of the agent. */
   readonly pid: number
   readonly state: SessionState
   /** Runs one turn. Rejects with `session_busy` while another one is running. */
-  send(prompt: string, options?: TurnOptions): Promise<TurnResult>
-  /** Stops the agent and the processes it started, as far as they can be found, and cancels a running turn. The conversation can still be resumed. */
+  send(prompt: string, options?: TurnOptions): Promise<TurnResult<Output>>
+  /** Stops the agent and the processes it started, as far as they can be found, and cancels a running turn. The conversation can still be resumed, unless the session is `isolated`. */
   close(): Promise<void>
 }

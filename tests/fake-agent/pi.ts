@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto"
-import { appendFileSync, closeSync, readdirSync } from "node:fs"
+import { appendFileSync, closeSync, readdirSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 import { parseArgs } from "node:util"
 
 import {
   type Conversation,
+  isOldVersion,
   loadConversation,
   playTurn,
   readMessages,
@@ -11,6 +13,24 @@ import {
 } from "./conversation.ts"
 
 const usage = { input: 6, output: 7, cacheRead: 3, cacheWrite: 1 }
+
+const isolationFlags = [
+  "no-tools",
+  "no-session",
+  "no-extensions",
+  "no-mcp",
+  "no-skills",
+  "no-prompt-templates",
+  "no-context-files",
+  "no-approve",
+]
+
+/** Whether the settings have packages, for which pi runs a command whatever the flags are. */
+function hasPackages(): boolean {
+  const directory = process.env.PI_CODING_AGENT_DIR
+  if (directory === undefined) return true
+  return "packages" in JSON.parse(readFileSync(join(directory, "settings.json"), "utf8"))
+}
 
 /** Acts as `pi --mode rpc`. */
 export function runPi(args: string[]): void {
@@ -21,9 +41,23 @@ export function runPi(args: string[]): void {
       session: { type: "string" },
       model: { type: "string" },
       thinking: { type: "string" },
+      "system-prompt": { type: "string" },
+      "append-system-prompt": { type: "string" },
     },
   })
-  const settings = { model: values.model as string, effort: values.thinking as string }
+  if (isOldVersion && values["no-mcp"]) return fail("Error: Unknown option: --no-mcp", 1)
+  // Without any of these, something of the user would reach the model, or the conversation would be saved.
+  const isIsolated =
+    isolationFlags.every(name => values[name] === true) &&
+    values["append-system-prompt"] === "" &&
+    !hasPackages() &&
+    values["system-prompt"] !== ""
+  const isolatedPrompt = isIsolated ? (values["system-prompt"] as string) : undefined
+  const settings = {
+    model: values.model as string,
+    effort: values.thinking as string,
+    isolatedPrompt,
+  }
   let conversation = { ...openConversation(values.session as string | undefined), ...settings }
   const switchConversation = () => {
     conversation = { ...openConversation(undefined), ...settings }

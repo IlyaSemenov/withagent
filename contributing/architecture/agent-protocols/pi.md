@@ -16,3 +16,12 @@ The statements below were checked with pi 1.11.0.
 - Provider errors are text that starts with the HTTP status.
 - pi has no approvals and no sandbox, so the adapter supports neither `onPermissionRequest` nor the read-only mode.
   `--approve` of the `full` mode trusts the extensions and settings of the project.
+- pi has no option for a schema of the answer, so the adapter does not support `outputSchema`; [a backlog item](../../../backlog/structured-output-for-opencode-and-pi.md) tracks it.
+
+In an isolated session:
+
+- pi has options to turn off the tools and the sources of instructions and extensions, and rejects the options that it does not know.
+- A `--system-prompt` that is the path of a file is read from there, and an empty one is replaced with `SYSTEM.md` of the user; the adapter ends the prompt with a line break to prevent both.
+- pi looks for the `packages` of its settings whatever the options are: it runs `npmCommand` of the user and installs the missing ones.
+  So the adapter replaces the agent directory of the user with a temporary one, which has links to the files with the credentials and the models, and a copy of the settings without `packages`.
+- `APPEND_SYSTEM.md` of the user is left out only when `--append-system-prompt` is given, even with an empty value.

@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto"
-import { realpath } from "node:fs/promises"
+import { mkdir, realpath } from "node:fs/promises"
+import { join } from "node:path"
 
 import type {
   AdapterOptions,
@@ -13,15 +14,23 @@ import { Failure } from "../error.ts"
 import type { JsonObject } from "../json.ts"
 import type { AgentProcess } from "../process/agent-process.ts"
 import { LineSplitter } from "../process/lines.ts"
+import { createTemporaryDirectory } from "../temporary-directory.ts"
 import type { TokenUsage } from "../types.ts"
+
+import { readModelSettings } from "./opencode-config.ts"
 
 const USERNAME = "withagent"
 /** How long to wait for the end of a turn after its error, which some failures do not have. */
 const ERROR_SETTLE_MS = 1_000
+/** The agent of OpenCode that isolated sessions define, because the system prompt belongs to an agent. */
+const ISOLATED_AGENT = "withagent"
+/** The oldest version that is known to keep a session in memory and to ignore the configuration; older ones may save the conversation silently. */
+const MIN_ISOLATED_VERSION = [1, 17] as const
 
 /** Drives a private `opencode serve` on the loopback interface over HTTP, one server per session. */
-export const createOpenCodeAdapter: CreateAdapter = options => {
+export const createOpenCodeAdapter: CreateAdapter = async (options, env) => {
   const model = parseModel(options.model)
+  const isolation = options.isolated ? await createIsolation(options, env) : undefined
   const password = randomBytes(24).toString("base64url")
   const address = Promise.withResolvers<string>()
 
@@ -29,7 +38,11 @@ export const createOpenCodeAdapter: CreateAdapter = options => {
     command: {
       command: "opencode",
       args: ["serve", "--hostname", "127.0.0.1", "--port", "0", ...options.nativeArgs],
-      env: { OPENCODE_SERVER_USERNAME: USERNAME, OPENCODE_SERVER_PASSWORD: password },
+      env: {
+        ...isolation?.env,
+        OPENCODE_SERVER_USERNAME: USERNAME,
+        OPENCODE_SERVER_PASSWORD: password,
+      },
     },
 
     async connect(agentProcess): Promise<Connection> {
@@ -46,6 +59,7 @@ export const createOpenCodeAdapter: CreateAdapter = options => {
         else turn?.onEvent(event)
       }, agentProcess)
       await connected.promise
+      if (isolation) await checkIsolation(server)
 
       const sessionId = await openConversation(server, options)
       const history: JsonObject[] =
@@ -56,7 +70,12 @@ export const createOpenCodeAdapter: CreateAdapter = options => {
         sessionId,
         startTurn(prompt, host) {
           turn = new OpenCodeTurn(server, sessionId, host, knownMessages)
-          turn.start({ parts: [{ type: "text", text: prompt }], model, variant: options.effort })
+          turn.start({
+            parts: [{ type: "text", text: prompt }],
+            model,
+            variant: options.effort,
+            ...(isolation && { agent: ISOLATED_AGENT }),
+          })
           return turn
         },
         requestExit: () => agentProcess.terminate(),
@@ -68,7 +87,75 @@ export const createOpenCodeAdapter: CreateAdapter = options => {
       if (url) address.resolve(url)
       else agentProcess.addDiagnostics(`${line}\n`)
     },
+
+    dispose: isolation?.dispose,
   }
+}
+
+/** Prepares the environment of an isolated session, which keeps the model and the providers of the user; the login stays in the data directory of OpenCode, which it does not change. */
+async function createIsolation(
+  { cwd, systemPrompt }: AdapterOptions,
+  env: Record<string, string | undefined>,
+): Promise<{ env: Record<string, string | undefined>; dispose: () => Promise<void> }> {
+  const modelSettings = await readModelSettings(cwd, env)
+  const { path: home, remove } = await createTemporaryDirectory(
+    "withagent-opencode",
+    async path => {
+      // OpenCode would install its plugin package into a writable configuration directory.
+      await mkdir(join(path, "opencode"), { mode: 0o555 })
+    },
+  )
+  const config = {
+    ...modelSettings.config,
+    share: "disabled",
+    autoupdate: false,
+    snapshot: false,
+    permission: { "*": "deny" },
+    // OpenCode takes its own prompt for an empty one.
+    agent: {
+      [ISOLATED_AGENT]: { ...modelSettings.agent, mode: "primary", prompt: systemPrompt || " " },
+    },
+  }
+  return {
+    env: {
+      XDG_CONFIG_HOME: home,
+      // Besides the configuration directory, OpenCode reads `~/.opencode`; unlike `HOME`, this variable does not hide the credentials of cloud providers.
+      OPENCODE_TEST_HOME: home,
+      OPENCODE_CONFIG: undefined,
+      OPENCODE_CONFIG_DIR: undefined,
+      OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
+      OPENCODE_PERMISSION: undefined,
+      OPENCODE_AUTO_SHARE: undefined,
+      OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+      OPENCODE_DISABLE_CLAUDE_CODE: "1",
+      OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
+      OPENCODE_PURE: "1",
+      OPENCODE_DB: ":memory:",
+    },
+    dispose: remove,
+  }
+}
+
+/** Fails for a version that may not know the environment of an isolated session, and for MCP servers, instructions, and plugins in the configuration, which an organization can add. */
+async function checkIsolation(server: OpenCodeServer): Promise<void> {
+  const { version } = await server.get("/global/health")
+  const [major = 0, minor = 0] = String(version).split(".").map(Number)
+  const [minMajor, minMinor] = MIN_ISOLATED_VERSION
+  // A version that is not a number does not pass either.
+  if (!(major > minMajor || (major === minMajor && minor >= minMinor)))
+    throw new Failure(
+      "unsupported",
+      `OpenCode ${version} cannot run an isolated session: update it to ${MIN_ISOLATED_VERSION.join(".")} or newer.`,
+    )
+  const config = await server.get("/config")
+  const leaked = ["mcp", "instructions", "plugin"].filter(
+    name => Object.keys(config[name] ?? {}).length > 0,
+  )
+  if (leaked.length > 0)
+    throw new Failure(
+      "unsupported",
+      `OpenCode cannot run an isolated session: its configuration still has ${leaked.join(", ")}.`,
+    )
 }
 
 /** OpenCode accepts the provider and the model separately; the name of a model can contain slashes. */
@@ -159,9 +246,12 @@ class OpenCodeServer {
 
 async function openConversation(
   server: OpenCodeServer,
-  { resume, cwd }: AdapterOptions,
+  { resume, cwd, isolated }: AdapterOptions,
 ): Promise<string> {
-  if (resume === undefined) return (await server.post("/session")).id
+  if (resume === undefined) {
+    // Without a title, OpenCode would ask a model for one, which costs tokens and can send the prompt to another provider.
+    return (await server.post("/session", isolated ? { title: "withagent" } : {})).id
+  }
   let session: JsonObject
   try {
     session = await server.get(`/session/${encodeURIComponent(resume)}`)

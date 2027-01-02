@@ -46,7 +46,7 @@
     "release": "changesets-release",
     "types": "bun check && bun check -p tests",
     "test": "bun test",
-    "test:agents": "bun test --max-concurrency 8 ./tests/agents/real.agent-test.ts",
+    "test:agents": "bun test --max-concurrency 8 ./tests/agents/real.agent-test.ts ./tests/agents/isolation.agent-test.ts",
     "test:package": "bun run build && bun test ./tests/package/consumer.package-test.ts",
     "prepublishOnly": "bun run build",
     "lint": "oxlint --fix && oxfmt",

@@ -5,6 +5,7 @@ import type { createSession, execute } from "withagent"
 import {
   getPermissions,
   openTestReviewer,
+  runTestCount,
   runTestReview,
   testAgents,
 } from "../declarations/test-agents.js"
@@ -16,7 +17,8 @@ export async function run() {
   await using session = await openTestReviewer()
   const { text } = await session.send("Continue.")
   const { usage } = await runTestReview()
-  return [text, usage?.inputTokens, getPermissions() === "read-only"]
+  const counts: number[] = (await runTestCount()).output
+  return [text, usage?.inputTokens, counts, getPermissions() === "read-only"]
 }
 
 // @ts-expect-error The agent is unknown.

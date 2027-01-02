@@ -35,6 +35,15 @@ export interface AgentSetup {
 
 const TEST_TIMEOUT_MS = 30_000
 
+const outputSchema = {
+  // Libraries that generate schemas add the dialect.
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  type: "object",
+  properties: { count: { type: "integer" } },
+  required: ["count"],
+  additionalProperties: false,
+}
+
 /** Declares the tests of one agent; `setUp` gets an empty directory for the state of the agent. */
 export function describeAgent(
   agent: AgentName,
@@ -117,6 +126,52 @@ export function describeAgent(
         result.text,
       ])
     })
+
+    if (agents[agent].outputSchema) {
+      it("returns the parsed answer for a schema", async () => {
+        const events: AgentEvent[] = []
+        const result = await execute({
+          ...base,
+          outputSchema,
+          prompt: directives.json({ count: 2 }),
+          onEvent: event => events.push(event),
+        })
+
+        expect(result.output).toEqual({ count: 2 })
+        expect(JSON.parse(result.text)).toEqual({ count: 2 })
+        // The means by which the agent gets the answer stay out of the progress.
+        expect(new Set(events.map(({ type }) => type))).toEqual(new Set(["session", "text"]))
+      })
+
+      it("passes the whole schema to the model", async () => {
+        const { $schema: _, ...schema } = {
+          ...outputSchema,
+          properties: { schema: { type: "object" } },
+          required: ["schema"],
+        }
+        const { output } = await execute({
+          ...base,
+          outputSchema: schema,
+          prompt: directives.schema,
+        })
+        expect(output).toEqual({ schema })
+      })
+
+      it("fails when the answer is not for the schema, and stays usable", async () => {
+        await using session = await createSession({ ...base, outputSchema })
+        await expect(session.send(directives.say("plain"))).rejects.toMatchObject({
+          code: "invalid_output",
+          partialText: expect.stringContaining("plain"),
+        })
+        expect((await session.send(directives.json({ count: 3 }))).output).toEqual({ count: 3 })
+      })
+    } else {
+      it("refuses a schema, which it cannot enforce", async () => {
+        await expect(createSession({ ...base, outputSchema })).rejects.toMatchObject({
+          code: "unsupported",
+        })
+      })
+    }
 
     it("continues the conversation in a session", async () => {
       await using session = await createSession(base)
@@ -289,5 +344,60 @@ export function describeAgent(
         })
       })
     }
+
+    describe("isolated", () => {
+      it("gives the model only the system prompt", async () => {
+        const isolated = { ...base, isolated: true, prompt: directives.context }
+        const { text } = await execute({ ...isolated, systemPrompt: "Translate. CANARY_PROMPT" })
+        expect(text).toBe("tools: none; canaries: CANARY_PROMPT")
+        expect((await execute(isolated)).text).toBe("tools: none; canaries: none")
+      })
+
+      it("replaces the instructions of the agent", async () => {
+        const ordinary = { ...base, prompt: directives.instructions }
+        const { text: ordinaryText } = await execute(ordinary)
+        const isolated = { ...ordinary, isolated: true }
+        for (const systemPrompt of ["Translate the texts.", undefined]) {
+          const { text } = await execute({ ...isolated, systemPrompt })
+          expect(text).toContain(systemPrompt ?? "")
+          // The agents still tell the model facts such as the working directory.
+          expect(text.length).toBeLessThan(ordinaryText.length / 2)
+        }
+      })
+
+      it("runs no command", async () => {
+        const target = getTarget("isolated.txt")
+        const prompt = directives.run(`touch '${target}'`)
+        await execute({ ...base, isolated: true, prompt })
+
+        expect(existsSync(target)).toBe(false)
+      })
+
+      it("keeps the conversation only until the session is closed", async () => {
+        const session = await createSession({ ...base, isolated: true })
+        try {
+          await session.send(directives.say("one"))
+          expect((await session.send(directives.say("two"))).text).toBe("answer #2 two")
+        } finally {
+          await session.close()
+        }
+        await expect(createSession({ ...base, resume: session.id })).rejects.toMatchObject({
+          code: "session_not_found",
+        })
+      })
+
+      if (agents[agent].outputSchema) {
+        it("returns the parsed answer for a schema", async () => {
+          const { output } = await execute({
+            ...base,
+            isolated: true,
+            systemPrompt: "Count.",
+            outputSchema,
+            prompt: directives.json({ count: 2 }),
+          })
+          expect(output).toEqual({ count: 2 })
+        })
+      }
+    })
   })
 }

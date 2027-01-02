@@ -5,6 +5,7 @@ import type { AdapterOptions, Connection, Turn, TurnHost, TurnOutcome } from "./
 import { agentLauncher } from "./agent-launcher.ts"
 import { agents } from "./agents.ts"
 import { AgentError, type AgentErrorDetails, Failure, getErrorMessage } from "./error.ts"
+import type { SchemaOutput } from "./schema-output.ts"
 import type {
   AgentEvent,
   AgentName,
@@ -67,12 +68,22 @@ export interface RunningAgent {
   stop(requestExit?: () => void): Promise<void>
 }
 
+// The first signature of each function requires the schema, so that a schema that can be missing does not promise an answer.
+
 /** Starts an agent and opens a conversation for several turns. Close the session to stop the agent. */
+export function createSession<const Schema extends object>(
+  options: SessionOptions & { outputSchema: Schema },
+): Promise<Session<SchemaOutput<Schema>>>
+export function createSession(options: SessionOptions): Promise<Session>
 export function createSession(options: SessionOptions): Promise<Session> {
   return openSession(agentLauncher, options)
 }
 
 /** Runs one prompt and stops the agent. */
+export function execute<const Schema extends object>(
+  options: ExecuteOptions & { outputSchema: Schema },
+): Promise<TurnResult<SchemaOutput<Schema>>>
+export function execute(options: ExecuteOptions): Promise<TurnResult>
 export function execute(options: ExecuteOptions): Promise<TurnResult> {
   return executePrompt(agentLauncher, options)
 }
@@ -157,6 +168,9 @@ function readSessionOptions(options: SessionOptions): SessionOptionsCopy {
       effort,
       permissions,
       onPermissionRequest,
+      isolated,
+      systemPrompt,
+      outputSchema,
       executable,
       env,
       nativeArgs,
@@ -170,6 +184,10 @@ function readSessionOptions(options: SessionOptions): SessionOptionsCopy {
       effort,
       permissions,
       onPermissionRequest,
+      isolated,
+      systemPrompt,
+      // Fails for functions, which the schema objects of validation libraries have.
+      outputSchema: structuredClone(outputSchema),
       executable,
       env: env && { ...env },
       nativeArgs: nativeArgs && [...nativeArgs],
@@ -219,8 +237,12 @@ async function startSession(
     // Adapters read the ID from a record of the agent without checking it.
     if (typeof connection.sessionId !== "string" || connection.sessionId === "")
       throw new Failure("protocol_error", "The agent did not report a session ID.")
-    const access = { permissions: adapterOptions.permissions, onPermissionRequest }
-    const session = new AgentSession(agent, access, runningAgent, connection)
+    const settings = {
+      permissions: adapterOptions.permissions,
+      onPermissionRequest,
+      hasOutputSchema: adapterOptions.outputSchema !== undefined,
+    }
+    const session = new AgentSession(agent, settings, runningAgent, connection)
     runningAgent.onSession?.(session)
     return session
   } catch (error) {
@@ -231,17 +253,19 @@ async function startSession(
   }
 }
 
-/** How the session answers the approval requests of the agent. */
-interface SessionAccess {
+/** What the session itself applies of its options. */
+interface SessionSettings {
   permissions: PermissionMode
   onPermissionRequest: SessionOptions["onPermissionRequest"]
+  /** Whether the answers are JSON to parse. */
+  hasOutputSchema: boolean
 }
 
 class AgentSession implements Session {
   readonly agent: AgentName
   readonly id: string
   readonly pid: number
-  readonly #access: SessionAccess
+  readonly #settings: SessionSettings
   readonly #runningAgent: RunningAgent
   readonly #connection: Connection
   #turn: StopRequest | undefined
@@ -251,14 +275,14 @@ class AgentSession implements Session {
 
   constructor(
     agent: AgentName,
-    access: SessionAccess,
+    settings: SessionSettings,
     runningAgent: RunningAgent,
     connection: Connection,
   ) {
     this.agent = agent
     this.id = connection.sessionId
     this.pid = runningAgent.pid
-    this.#access = access
+    this.#settings = settings
     this.#runningAgent = runningAgent
     this.#connection = connection
     // The only listener of the session: one for each turn would keep the results of all turns until the agent exits.
@@ -313,6 +337,7 @@ class AgentSession implements Session {
         agent: this.agent,
         sessionId: outcome.sessionId,
         text: outcome.text,
+        output: this.#settings.hasOutputSchema ? parseOutput(outcome.text) : undefined,
         ...(outcome.usage && { usage: outcome.usage }),
         raw: outcome.raw,
       }
@@ -387,7 +412,7 @@ class AgentSession implements Session {
     partialText: PartialText,
     stop: StopRequest,
   ): TurnHost {
-    const { onPermissionRequest, permissions } = this.#access
+    const { onPermissionRequest, permissions } = this.#settings
     let isBroken = false
     const breakCallback = (name: string, error: unknown) => {
       isBroken = true
@@ -527,7 +552,7 @@ async function resolveOptions(
   launcher: AgentLauncher,
   options: SessionOptions,
 ): Promise<AdapterOptions> {
-  const { agent, resume, permissions = "native" } = options
+  const { agent, resume, permissions = "native", outputSchema, isolated = false } = options
   if (!Object.hasOwn(agents, agent)) {
     throw new Failure(
       "invalid_options",
@@ -556,6 +581,13 @@ async function resolveOptions(
       `Agent '${agent}' never asks for approval, so \`onPermissionRequest\` would not protect anything.`,
     )
   }
+  checkIsolation(options)
+  if (outputSchema !== undefined) {
+    if (typeof outputSchema !== "object" || outputSchema === null || Array.isArray(outputSchema))
+      throw new Failure("invalid_options", "`outputSchema` is not a JSON Schema object.")
+    if (!agents[agent].outputSchema)
+      throw new Failure("unsupported", `Agent '${agent}' cannot enforce \`outputSchema\`.`)
+  }
   return {
     cwd: await launcher.resolveDirectory(options.cwd ?? process.cwd()),
     resume,
@@ -563,7 +595,45 @@ async function resolveOptions(
     effort: options.effort,
     permissions,
     hasPermissionHandler: options.onPermissionRequest !== undefined,
+    isolated,
+    systemPrompt: options.systemPrompt ?? "",
+    outputSchema: outputSchema && removeDialect(outputSchema),
     nativeArgs: options.nativeArgs ?? [],
+  }
+}
+
+/** Rejects options that an isolated session would have to ignore, and those that only it has. */
+function checkIsolation(options: SessionOptions): void {
+  const { isolated, systemPrompt } = options
+  if (isolated !== undefined && typeof isolated !== "boolean")
+    throw new Failure("invalid_options", "`isolated` is not a boolean.")
+  if (systemPrompt !== undefined) {
+    if (typeof systemPrompt !== "string" || systemPrompt.trim() === "")
+      throw new Failure("invalid_options", "`systemPrompt` is empty.")
+    if (!isolated) throw new Failure("invalid_options", "`systemPrompt` requires `isolated`.")
+  }
+  if (!isolated) return
+  for (const name of ["resume", "permissions", "onPermissionRequest"] as const) {
+    if (options[name] !== undefined)
+      throw new Failure(
+        "invalid_options",
+        `\`${name}\` does not apply to an isolated session, which has no tools and saves no conversation.`,
+      )
+  }
+}
+
+/** Removes the dialect, which validation libraries add to the schemas they generate: Claude Code rejects any but its own. */
+function removeDialect(schema: object): object {
+  const { $schema: _, ...rest } = schema as { $schema?: unknown }
+  return rest
+}
+
+/** Parses an answer that the agent has given for a schema. */
+function parseOutput(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch (error) {
+    throw new Failure("invalid_output", "The answer is not JSON.", { cause: error })
   }
 }
 

@@ -7,7 +7,7 @@ So `createSession` and `execute` take one object whose `agent` is a value like a
 await createSession({ agent, cwd, resume: sessionId, permissions: "read-only" })
 ```
 
-What an agent does not support fails at run time with `unsupported`, and the `agents` object tells it in advance.
+What an agent does not support fails at run time with `unsupported`, and the `agents` object tells in advance what the agent never supports; its version or its configuration can limit it further.
 Everything specific to one agent goes through `nativeArgs` and `env`.
 
 The alternatives:

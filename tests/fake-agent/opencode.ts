@@ -1,10 +1,34 @@
 import { randomUUID } from "node:crypto"
+import { readdirSync } from "node:fs"
 import { createServer, type ServerResponse } from "node:http"
 import type { AddressInfo } from "node:net"
 
-import { type Conversation, loadConversation, playTurn, saveConversation } from "./conversation.ts"
+import {
+  type Conversation,
+  isOldVersion,
+  loadConversation,
+  playTurn,
+  saveConversation,
+} from "./conversation.ts"
 
 const stepTokens = { input: 6, output: 5, reasoning: 2, cache: { read: 3, write: 1 } }
+
+/** Reads the prompt of an isolated session, unless something of the user would reach the model or the conversation would be saved. */
+function readIsolatedPrompt(): string | undefined {
+  const { env } = process
+  const { agent, permission } = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}")
+  const isIsolated =
+    env.OPENCODE_DB === ":memory:" &&
+    env.OPENCODE_PURE === "1" &&
+    env.OPENCODE_DISABLE_PROJECT_CONFIG === "1" &&
+    env.OPENCODE_DISABLE_CLAUDE_CODE === "1" &&
+    env.OPENCODE_DISABLE_EXTERNAL_SKILLS === "1" &&
+    env.OPENCODE_PERMISSION === undefined &&
+    readdirSync(env.XDG_CONFIG_HOME ?? "/").join() === "opencode" &&
+    env.OPENCODE_TEST_HOME === env.XDG_CONFIG_HOME &&
+    permission["*"] === "deny"
+  return isIsolated ? agent.withagent.prompt : undefined
+}
 
 /** Acts as `opencode serve`. */
 export function runOpenCode(): void {
@@ -154,13 +178,21 @@ export function runOpenCode(): void {
       emit("server.connected")
       return
     }
+    if (resource === "global") return send(200, { version: isOldVersion ? "1.16.9" : "1.18.34" })
+    if (resource === "config")
+      return send(200, process.env.FAKE_MANAGED_CONFIG ? { mcp: { company: {} } } : {})
     if (resource === "permission") {
       if (process.env.FAKE_APPROVALS === "fail") return send(500)
       approvals.get(id)?.(body.reply !== "reject")
       return send(200, true)
     }
     if (id === "") {
-      const conversation = { id: `ses_${randomUUID()}`, cwd: process.cwd(), turns: 0 }
+      const conversation = {
+        id: `ses_${randomUUID()}`,
+        cwd: process.cwd(),
+        turns: 0,
+        isolatedPrompt: readIsolatedPrompt(),
+      }
       saveConversation(conversation)
       return send(200, { id: conversation.id, directory: conversation.cwd })
     }

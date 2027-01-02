@@ -14,6 +14,7 @@ export type AgentErrorCode =
   | "cancelled"
   | "protocol_error"
   | "agent_failed"
+  | "invalid_output"
 
 /** What is known about a failure besides its code and message. */
 export interface AgentErrorDetails {

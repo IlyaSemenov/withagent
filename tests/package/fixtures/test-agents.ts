@@ -12,6 +12,11 @@ export function runTestReview() {
   return testAgents.execute({ agent: "codex", prompt: "Review the working tree." })
 }
 
+export function runTestCount() {
+  const outputSchema = { type: "array", items: { type: "number" } } as const
+  return testAgents.execute({ agent: "codex", prompt: "Count the files.", outputSchema })
+}
+
 export function getPermissions() {
   return testAgents.sessions[0]?.options.permissions
 }

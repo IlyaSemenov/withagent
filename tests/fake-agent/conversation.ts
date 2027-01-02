@@ -4,7 +4,7 @@ import { closeSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 
-import { findDirective } from "../agents/directives.ts"
+import { findDirective, splitAnswers } from "../agents/directives.ts"
 
 /** State of a conversation on disk, where another process of the fake agent finds it. */
 export interface Conversation {
@@ -17,6 +17,8 @@ export interface Conversation {
   history?: object[]
   /** What the conversation last ran with; only Codex restores it. */
   hasFullAccess?: boolean
+  /** What the model of an isolated session is told; such a conversation stays in the process. */
+  isolatedPrompt?: string | undefined
   /** The approval reviewer selected for the last turn; only Codex restores it. */
   reviewer?: string
 }
@@ -25,14 +27,23 @@ function getPath(id: string): string {
   return join(process.env.FAKE_STATE ?? "", `${id}.json`)
 }
 
-/** Reads a conversation of any process of the fake agent. */
+/** Isolated conversations by ID. */
+const unsavedConversations = new Map<string, Conversation>()
+
+/** Reads a conversation of any process of the fake agent, or an isolated one of this process. */
 export function loadConversation(id: string): Conversation | undefined {
+  const unsaved = unsavedConversations.get(id)
+  if (unsaved) return unsaved
   const path = getPath(id)
   return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Conversation) : undefined
 }
 
-/** Saves a conversation for other processes. */
+/** Saves a conversation for other processes, unless it is isolated. */
 export function saveConversation(conversation: Conversation): void {
+  if (conversation.isolatedPrompt !== undefined) {
+    unsavedConversations.set(conversation.id, conversation)
+    return
+  }
   writeFileSync(getPath(conversation.id), JSON.stringify(conversation))
 }
 
@@ -83,10 +94,27 @@ export async function playTurn(
         [],
         onText,
       )
+    case "CONTEXT": {
+      const { isolatedPrompt } = conversation
+      const canaries = isolatedPrompt?.match(/CANARY_[A-Z_]+/g)?.join(" ") ?? "none"
+      const tools = isolatedPrompt === undefined ? "shell" : "none"
+      return answer(0, `tools: ${tools}; canaries: ${canaries}`, [], onText)
+    }
+    case "INSTRUCTIONS":
+      return answer(
+        0,
+        conversation.isolatedPrompt ?? "You are a coding agent. ".repeat(9),
+        [],
+        onText,
+      )
+    case "JSON":
+      return answer(0, splitAnswers(argument).at(-1) as string, [], onText)
     case "FAIL_AUTH":
       return { status: "unauthorized" }
     case "RUN": {
       onText(0, "let me run it")
+      if (conversation.isolatedPrompt !== undefined)
+        return answer(1, "tool said: no such tool", ["let me run it"], onText)
       const access = await onToolStart(argument)
       // Tests write only with `touch`.
       const command = access === "sandbox" ? `touch() { return 1; }; ${argument}` : argument
@@ -164,6 +192,16 @@ function answer(
   for (const part of text.match(/.{1,8}/gsu) ?? []) onText(message, part)
   return { status: "completed", messages: [...previous, text] }
 }
+
+/** Rewrites the directives about a schema, which a model without one cannot follow. */
+export function resolveSchema(prompt: string, schema: object | undefined): string {
+  return schema
+    ? prompt.replace(/DO:SCHEMA/, () => `DO:JSON ${JSON.stringify({ schema })}`)
+    : prompt.replace(/DO:(JSON|SCHEMA).*/, "DO:SAY no schema")
+}
+
+/** Whether the agent acts as a version that does not know how to run an isolated session. */
+export const isOldVersion = process.env.FAKE_VERSION === "old"
 
 /** Reads JSON lines from stdin and exits at its end, as the agents do. */
 export function readMessages(onMessage: (message: any) => void): void {

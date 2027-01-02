@@ -11,12 +11,25 @@ export interface AdapterOptions {
   permissions: PermissionMode
   /** Whether the caller decides on approval requests in the `native` mode, so that nothing else may approve them there. */
   hasPermissionHandler: boolean
+  /**
+   * Whether the agent must work without tools, without the instructions and the extensions of the user and the project, and without saving the conversation, but with the login and the model of the user.
+   * The adapter must fail with `unsupported` when the agent does not confirm or may ignore any of this, such as in an older version.
+   * The session then never resumes a conversation, and `permissions` are `native`.
+   */
+  isolated: boolean
+  /** Instructions of an isolated session; empty when the model must get none. */
+  systemPrompt: string
+  /** Schema that the adapter must make the agent enforce. */
+  outputSchema: object | undefined
   nativeArgs: readonly string[]
 }
 
 // contributing/decisions/agents/agent-protocols.md weighs other ways to run the agents.
-/** Creates the adapter of one session; throws a `Failure` for options that the agent cannot accept. */
-export type CreateAdapter = (options: AdapterOptions) => Adapter
+/** Creates the adapter of one session for a process with the environment `env`; fails with a `Failure` for options that the agent cannot accept. */
+export type CreateAdapter = (
+  options: AdapterOptions,
+  env: Record<string, string | undefined>,
+) => Adapter | Promise<Adapter>
 
 /**
  * Speaks the protocol of one agent.
@@ -32,11 +45,13 @@ export interface Adapter {
   onLine(line: string, process: AgentProcess): void
   /** Explains an exit during startup by stderr, for agents that report the cause only there. */
   explainExit?(stderr: string): ExitExplanation | undefined
+  /** Removes the temporary files that the adapter has created for the process, once it is gone; can be called again. */
+  dispose?(): Promise<void>
 }
 
 /** Why the agent has exited during startup, for the error of the session. */
 export interface ExitExplanation {
-  code: "session_not_found" | "auth_required"
+  code: "session_not_found" | "auth_required" | "unsupported" | "invalid_options"
   message: string
 }
 
@@ -71,6 +86,7 @@ export type TurnOutcome =
   | {
       status: "completed"
       sessionId: string
+      /** The answer; with an `outputSchema`, JSON that the agent has accepted as matching it. */
       text: string
       usage: TokenUsage | undefined
       raw: unknown

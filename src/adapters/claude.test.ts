@@ -1,6 +1,18 @@
 import { describe, expect, test } from "bun:test"
 
-import { createResultFailure } from "./claude.ts"
+import { createResultFailure, explainExit } from "./claude.ts"
+
+test("recognizes a version without isolation support", () => {
+  expect(explainExit("error: unknown option '--safe-mode'\n")?.code).toBe("unsupported")
+  expect(explainExit("error: unknown option '--other'\n")).toBeUndefined()
+})
+
+test("recognizes a schema that Claude Code does not accept", () => {
+  const reason = 'strict mode: unknown keyword: "prefixItems"'
+  expect(explainExit(`Error: --json-schema is not a valid JSON Schema: ${reason}\n`)).toMatchObject(
+    { code: "invalid_options", message: expect.stringContaining(reason) },
+  )
+})
 
 describe("createResultFailure", () => {
   test("recognizes a missing conversation by the reason or, in older versions, by the text", () => {
@@ -20,6 +32,13 @@ describe("createResultFailure", () => {
     expect(createResultFailure({ result: "Unauthorized", api_error_status: 401 }).code).toBe(
       "auth_required",
     )
+  })
+
+  test("recognizes that the model has not managed to match the schema", () => {
+    const errors = ["Failed to provide valid structured output after 5 attempts"]
+    expect(
+      createResultFailure({ subtype: "error_max_structured_output_retries", errors }),
+    ).toMatchObject({ code: "invalid_output", message: errors[0] })
   })
 
   test("keeps the reason of any other failure", () => {

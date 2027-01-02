@@ -2,9 +2,11 @@ import { randomUUID } from "node:crypto"
 
 import {
   type Conversation,
+  isOldVersion,
   loadConversation,
   playTurn,
   readMessages,
+  resolveSchema,
   saveConversation,
   writeMessage,
 } from "./conversation.ts"
@@ -24,6 +26,8 @@ export function runCodex(): void {
   let thread: Conversation
   let turnId = ""
   let requests = 0
+  let allowsExperiments = false
+  const modelProvider = process.env.FAKE_PROVIDER ?? "openai"
   const configuredReviewer = process.env.FAKE_REVIEWER ?? "user"
   let abort: AbortController | undefined
   const approvals = new Map<string, (isAllowed: boolean) => void>()
@@ -125,6 +129,7 @@ export function runCodex(): void {
         approvals.get(id)?.(result.decision === "accept")
         break
       case "initialize":
+        allowsExperiments = params.capabilities?.experimentalApi === true
         respond({ userAgent: "fake" })
         break
       case "config/read":
@@ -132,6 +137,14 @@ export function runCodex(): void {
         break
       case "thread/start": {
         checkServers(params)
+        // Without the right options, the real agent refuses the isolation.
+        const isIsolated =
+          !isOldVersion &&
+          allowsExperiments &&
+          params.isolatedDynamicTools === true &&
+          params.ephemeral === true &&
+          params.environments?.length === 0 &&
+          params.developerInstructions === ""
         const reviewer = params.approvalsReviewer ?? configuredReviewer
         const opened = {
           id: randomUUID(),
@@ -140,10 +153,13 @@ export function runCodex(): void {
           model: params.model,
           hasFullAccess: params.sandbox === "danger-full-access",
           reviewer,
+          isolatedPrompt: isIsolated ? params.baseInstructions : undefined,
         }
-        if (!params.ephemeral) thread = opened
+        if (!params.ephemeral || isIsolated) thread = opened
         respond({
+          ...(isIsolated && { isolatedDynamicTools: true }),
           thread: { id: opened.id },
+          modelProvider,
           approvalPolicy: "on-request",
           sandbox: { type: "workspaceWrite" },
           approvalsReviewer: reviewer,
@@ -162,7 +178,7 @@ export function runCodex(): void {
         checkServers(params)
         thread = saved
         requests = saved.turns
-        respond({ thread: { id: saved.id } })
+        respond({ thread: { id: saved.id }, modelProvider })
         reportUsage()
         break
       }
@@ -188,8 +204,9 @@ export function runCodex(): void {
           respond({ turn: {} })
           break
         }
+        const prompt = resolveSchema(params.input[0].text, params.outputSchema)
         // The start of the answer comes before the reply.
-        void runTurn(params.input[0].text, sandbox)
+        void runTurn(prompt, sandbox)
         respond({ turn: { id: turnId } })
         break
       }

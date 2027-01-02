@@ -5,6 +5,7 @@ import { createClaudeAdapter } from "./adapters/claude.ts"
 import { createCodexAdapter } from "./adapters/codex.ts"
 import { createOpenCodeAdapter } from "./adapters/opencode.ts"
 import { createPiAdapter } from "./adapters/pi.ts"
+import { agents } from "./agents.ts"
 import { Failure, getErrorMessage } from "./error.ts"
 import { AgentProcess } from "./process/agent-process.ts"
 import type { AgentLauncher, LaunchRequest, RunningAgent } from "./session.ts"
@@ -35,13 +36,30 @@ async function resolveDirectory(path: string): Promise<string> {
 }
 
 async function launch({ agent, options, executable, env }: LaunchRequest): Promise<RunningAgent> {
-  const adapter = adapterFactories[agent](options)
+  const adapter = await adapterFactories[agent](options, { ...process.env, ...env })
+  const dispose = async () => {
+    // Only temporary files would be left, so a failure to remove them must not hide the result.
+    await adapter.dispose?.().catch(() => {})
+  }
   const command = { ...adapter.command, ...(executable !== undefined && { command: executable }) }
-  const agentProcess: AgentProcess = await AgentProcess.start(command, {
-    cwd: options.cwd,
-    env,
-    onLine: line => adapter.onLine(line, agentProcess),
-  })
+  let agentProcess: AgentProcess
+  try {
+    agentProcess = await AgentProcess.start(command, {
+      cwd: options.cwd,
+      env,
+      onLine: line => adapter.onLine(line, agentProcess),
+    })
+  } catch (error) {
+    await dispose()
+    // The caller knows an executable of its own; otherwise, the message is for the user of the application.
+    if (error instanceof Failure && error.code === "agent_not_found" && executable === undefined)
+      throw new Failure(
+        "agent_not_found",
+        `${agents[agent].title} is not installed, or its command '${command.command}' is not in PATH.`,
+        { cause: error },
+      )
+    throw error
+  }
   return {
     pid: agentProcess.pid,
     get stderr() {
@@ -54,7 +72,10 @@ async function launch({ agent, options, executable, env }: LaunchRequest): Promi
       })
       return Promise.race([adapter.connect(agentProcess), exited])
     },
-    stop: requestExit => agentProcess.stop(requestExit),
+    async stop(requestExit) {
+      await agentProcess.stop(requestExit)
+      await dispose()
+    },
   }
 }
 

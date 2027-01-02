@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { parseArgs } from "node:util"
 
 import { type AgentName, agents, type PermissionMode } from "../index.ts"
@@ -16,6 +17,9 @@ export interface RunCommand {
   model: string | undefined
   effort: string | undefined
   permissions: PermissionMode | undefined
+  isolated: boolean | undefined
+  systemPrompt: string | undefined
+  outputSchema: object | undefined
   executable: string | undefined
   timeoutMs: number | undefined
   nativeArgs: string[]
@@ -30,6 +34,9 @@ const options = {
   model: { type: "string" },
   effort: { type: "string" },
   permissions: { type: "string" },
+  isolated: { type: "boolean" },
+  "system-prompt": { type: "string" },
+  "output-schema": { type: "string" },
   executable: { type: "string" },
   timeout: { type: "string" },
   json: { type: "boolean" },
@@ -57,6 +64,12 @@ Options:
   --permissions <mode>  native: your own configuration of the agent, denying what it would ask about (default)
                         read-only: no changes to files in the working directory (claude, codex)
                         full: no approval requests; pi also trusts the settings and extensions of the project
+  --isolated            Use the agent as a language model, with your login and model: no tools,
+                        instructions, extensions, or saved conversation
+  --system-prompt <text>
+                        Instructions for the model, with --isolated
+  --output-schema <file>
+                        JSON Schema of the answer, which is then printed as JSON (claude, codex)
   --executable <path>   Command to run instead of the one named after the agent
   --timeout <duration>  Limit for the whole run, such as 90s, 15m, or 1h
   --json                Print one JSON object with the result or the error
@@ -96,6 +109,10 @@ export function parseCommand(args: readonly string[]): RunCommand | "help" | "ve
     model: values.model,
     effort: values.effort,
     permissions: values.permissions as PermissionMode | undefined,
+    isolated: values.isolated,
+    systemPrompt: values["system-prompt"],
+    outputSchema:
+      values["output-schema"] === undefined ? undefined : readSchema(values["output-schema"]),
     executable: values.executable,
     timeoutMs: values.timeout === undefined ? undefined : readTimeout(values.timeout),
     nativeArgs: native,
@@ -118,6 +135,15 @@ function parseOwnArgs(args: string[]) {
     // The runtime advises to pass a positional argument after `--`, where it would go to the agent.
     const [problem] = message.split(". To specify a positional argument")
     throw new UsageError(`${problem}. Pass a prompt that starts with a dash through stdin.`)
+  }
+}
+
+/** Reads a schema from a file; the API checks that it is an object. */
+function readSchema(path: string): object {
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as object
+  } catch (error) {
+    throw new UsageError(`Cannot read the schema from '${path}': ${(error as Error).message}`)
   }
 }
 

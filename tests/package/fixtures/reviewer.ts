@@ -12,3 +12,15 @@ export async function review(cwd: string) {
   const { text, usage } = await execute({ agent: "codex", cwd, prompt: "Review the working tree." })
   return { text, usage }
 }
+
+export function openClassifier() {
+  return createSession({
+    agent: "codex",
+    isolated: true,
+    outputSchema: {
+      type: "object",
+      properties: { topic: { type: "string", enum: ["billing", "bug"] } },
+      required: ["topic"],
+    },
+  })
+}

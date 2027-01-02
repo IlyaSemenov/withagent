@@ -4,7 +4,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, relative } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -81,6 +81,8 @@ async function runPatchedNodeScript(body: string): Promise<string> {
   return output
 }
 
+const denyAll = () => "deny"
+
 describe("options", () => {
   test.concurrent.each([
     ["an unknown agent", { agent: "gemini" }, "invalid_options"],
@@ -98,18 +100,37 @@ describe("options", () => {
       { agent: "opencode", model: "glm" },
       "invalid_options",
     ],
+    ["a handler for an agent that never asks", { onPermissionRequest: denyAll }, "unsupported"],
+    ["a schema that is not an object", { agent: "claude", outputSchema: [] }, "invalid_options"],
     [
-      "a handler for an agent that never asks",
-      { onPermissionRequest: () => "deny" },
-      "unsupported",
+      "a schema that is not plain data",
+      { agent: "claude", outputSchema: { parse() {} } },
+      "invalid_options",
     ],
-    ["an agent that is not installed", { env: { PATH: "/usr/bin:/bin" } }, "agent_not_found"],
+    ["a value of `isolated` that is not a boolean", { isolated: "yes" }, "invalid_options"],
+    ["a system prompt without isolation", { systemPrompt: "Translate." }, "invalid_options"],
+    ["an empty system prompt", { isolated: true, systemPrompt: " " }, "invalid_options"],
+    ["isolation of a resumed conversation", { isolated: true, resume: "1" }, "invalid_options"],
+    ["isolation with permissions", { isolated: true, permissions: "full" }, "invalid_options"],
+    [
+      "isolation with a handler",
+      { agent: "claude", isolated: true, onPermissionRequest: denyAll },
+      "invalid_options",
+    ],
+    ["an agent that is not installed", { env: { PATH: "/missing" } }, "agent_not_found"],
     ["a missing executable", { executable: "/missing/pi" }, "agent_not_found"],
   ])("rejects %s", async (_, override, code) => {
     const options = { ...base, prompt: directives.say("hello"), ...override } as Parameters<
       typeof execute
     >[0]
     expect(await catchError(execute(options))).toMatchObject({ name: "AgentError", code })
+  })
+
+  test.concurrent("names the agent that is not installed", async () => {
+    const error = await catchError(
+      execute({ agent: "claude", prompt: "Hello", env: { PATH: "/missing" } }),
+    )
+    expect(error.message).toStartWith("Claude Code is not installed")
   })
 
   test.concurrent("rejects a startup timeout of null in a session", async () => {
@@ -135,6 +156,81 @@ test.concurrent("runs the given executable by its name or path", async () => {
     const { text } = await execute({ ...base, executable, prompt: directives.settings })
     expect(text).toBe("nightly undefined")
   }
+})
+
+describe("isolation", () => {
+  test.concurrent.each(["claude", "codex", "opencode", "pi"] as const)(
+    "is refused by a version of %s that does not support it",
+    async agent => {
+      const options: SessionOptions = {
+        ...base,
+        agent,
+        env: { ...env, FAKE_VERSION: "old" },
+      }
+      expect((await execute({ ...options, prompt: directives.say("hello") })).text).toBe(
+        "answer #1 hello",
+      )
+      expect(await catchError(createSession({ ...options, isolated: true }))).toMatchObject({
+        code: "unsupported",
+      })
+    },
+  )
+
+  test.concurrent("keeps the login and the settings of pi, but not its packages", async () => {
+    const agentDirectory = join(directory, "pi-agent")
+    await mkdir(agentDirectory)
+    await writeFile(join(agentDirectory, "auth.json"), "{}")
+    const settings = { defaultModel: "own", packages: ["npm:own"] }
+    await writeFile(join(agentDirectory, "settings.json"), `\n${JSON.stringify(settings)}`)
+    const wrapper = join(directory, "pi-listing")
+    const log = join(directory, "pi-listing.log")
+    await writeFile(
+      wrapper,
+      `#!/bin/sh\ncd "$PI_CODING_AGENT_DIR" && ls > '${log}' && readlink auth.json >> '${log}' && cat settings.json >> '${log}'\nexec pi "$@"\n`,
+      { mode: 0o755 },
+    )
+    const options = { ...base, env: { ...env, PI_CODING_AGENT_DIR: agentDirectory } }
+    await execute({
+      ...options,
+      executable: wrapper,
+      isolated: true,
+      prompt: directives.say("hello"),
+    })
+    expect(await Bun.file(log).text()).toBe(
+      `auth.json\nsettings.json\n${agentDirectory}/auth.json\n{"defaultModel":"own"}`,
+    )
+  })
+
+  test.concurrent("is refused when an organization adds its own configuration to OpenCode", async () => {
+    const opening = createSession({
+      ...base,
+      agent: "opencode",
+      isolated: true,
+      env: { ...env, FAKE_MANAGED_CONFIG: "1" },
+    })
+    expect(await catchError(opening)).toMatchObject({
+      code: "unsupported",
+      message: expect.stringContaining("mcp"),
+    })
+  })
+
+  test.concurrent.each(["opencode", "pi"])("leaves no temporary files of %s", async agent => {
+    const temporary = join(directory, `temporary-${agent}`)
+    await mkdir(temporary)
+    const output = await runPatchedNodeScript(`
+      import { readdirSync } from "node:fs"
+      process.env.TMPDIR = ${JSON.stringify(temporary)}
+      const isolated = { ...options, agent: "${agent}", isolated: true }
+      const session = await createSession(isolated)
+      console.log(readdirSync(process.env.TMPDIR).length)
+      await session.close()
+      console.log(readdirSync(process.env.TMPDIR).length)
+      await createSession({ ...isolated, executable: "/missing/agent" }).catch(error => console.log(error.code))
+      await createSession({ ...isolated, env: { ...options.env, FAKE_VERSION: "old" } }).catch(error => console.log(error.code))
+    `)
+    expect(output).toBe("1\n0\nagent_not_found\nunsupported\n")
+    expect(await readdir(temporary)).toEqual([])
+  })
 })
 
 describe("session", () => {
@@ -385,6 +481,12 @@ describe("startup", () => {
       expect.stringMatching(/^Cannot start the watchdog of 'pi': spawn .*E/),
     ])
     expect(isRunning(pid)).toBe(false)
+  })
+
+  test.concurrent("fails when the provider of Codex cannot enforce the schema", async () => {
+    const options = { ...base, agent: "codex", outputSchema: { type: "object" } } as const
+    const opening = createSession({ ...options, env: { ...env, FAKE_PROVIDER: "own" } })
+    expect(await catchError(opening)).toMatchObject({ code: "unsupported" })
   })
 
   test.concurrent("fails when the agent does not tell the session ID", async () => {
@@ -642,6 +744,34 @@ describe("turn", () => {
       onEvent: event => event.type === "warning" && warnings.push(event.message),
     })
     expect(warnings).toEqual(["Dismissed the dialog of a pi extension: Proceed?"])
+  })
+
+  test.concurrent("fails when Claude Code answers in another conversation without using the schema", async () => {
+    await using session = await createSession({
+      ...base,
+      agent: "claude",
+      outputSchema: { type: "object" },
+      env: { ...env, FAKE_RESULT_SESSION_ID: "another" },
+    })
+    expect(await catchError(session.send(directives.say("one")))).toMatchObject({
+      code: "session_mismatch",
+    })
+    expect(session.state).toBe("closed")
+  })
+
+  test.concurrent("reports an answer that Claude Code has rejected and the model has corrected", async () => {
+    const warnings: string[] = []
+    const { output } = await execute({
+      ...base,
+      agent: "claude",
+      outputSchema: { type: "object" },
+      prompt: directives.json({ count: "two" }, { count: 2 }),
+      onEvent: event => event.type === "warning" && warnings.push(event.message),
+    })
+    expect(output).toEqual({ count: 2 })
+    expect(warnings).toEqual([
+      "Claude Code rejected an answer: Output does not match required schema",
+    ])
   })
 
   test.concurrent("does not take a result of a background task of Claude Code for the answer", async () => {

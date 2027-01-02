@@ -1,3 +1,7 @@
+import { access, readFile, symlink, writeFile } from "node:fs/promises"
+import { homedir } from "node:os"
+import { join, resolve } from "node:path"
+
 import type {
   AdapterOptions,
   Connection,
@@ -10,16 +14,18 @@ import type {
 import { Failure } from "../error.ts"
 import { type JsonObject, parseJsonObject } from "../json.ts"
 import type { AgentProcess } from "../process/agent-process.ts"
+import { createTemporaryDirectory, type TemporaryDirectory } from "../temporary-directory.ts"
 
 const STATE_ID = "state"
 const DIALOG_METHODS = ["select", "confirm", "input", "editor"]
 
 /** Drives `pi --mode rpc`, one process per session. */
-export const createPiAdapter: CreateAdapter = options => {
+export const createPiAdapter: CreateAdapter = async (options, env) => {
   const { resume } = options
   // pi takes such a value for a path, and starts an empty conversation when the file is missing.
   if (resume?.endsWith(".jsonl"))
     throw new Failure("session_not_found", `'${resume}' is a file, not a session ID of pi.`)
+  const agentDirectory = options.isolated ? await createAgentDirectory(options.cwd, env) : undefined
   let state = Promise.withResolvers<JsonObject>()
   let turn: PiTurn | undefined
 
@@ -31,7 +37,11 @@ export const createPiAdapter: CreateAdapter = options => {
   }
 
   return {
-    command: { command: "pi", args: createArgs(options) },
+    command: {
+      command: "pi",
+      args: createArgs(options),
+      ...(agentDirectory && { env: { [AGENT_DIRECTORY_VARIABLE]: agentDirectory.path } }),
+    },
 
     async connect(agentProcess): Promise<Connection> {
       const { sessionId, messageCount } = await readState(agentProcess)
@@ -73,21 +83,99 @@ export const createPiAdapter: CreateAdapter = options => {
     },
 
     explainExit,
+    dispose: agentDirectory?.remove,
   }
 }
 
-function createArgs({ resume, model, effort, permissions, nativeArgs }: AdapterOptions): string[] {
+const AGENT_DIRECTORY_VARIABLE = "PI_CODING_AGENT_DIR"
+/** Files with the credentials and with the providers and models that they are for. */
+const LOGIN_FILES = ["auth.json", "models.json", "models-store.json"]
+
+/**
+ * Creates a directory for an isolated session in place of that of the user, with the login and the settings except for the packages.
+ * The options of pi turn off the extensions, but pi would still look for the packages, with a command of the user, and install the missing ones.
+ */
+async function createAgentDirectory(
+  cwd: string,
+  env: Record<string, string | undefined>,
+): Promise<TemporaryDirectory> {
+  const home = env.HOME ?? homedir()
+  const source = resolve(
+    cwd,
+    env[AGENT_DIRECTORY_VARIABLE]?.replace(/^~(?=\/|$)/, home) || join(home, ".pi", "agent"),
+  )
+  return createTemporaryDirectory("withagent-pi", async path => {
+    for (const name of LOGIN_FILES) {
+      const file = join(source, name)
+      const exists = await access(file).then(
+        () => true,
+        () => false,
+      )
+      // pi writes refreshed credentials through the link.
+      if (exists) await symlink(file, join(path, name))
+    }
+    const { packages: _, ...settings } = await readSettings(join(source, "settings.json"))
+    await writeFile(join(path, "settings.json"), JSON.stringify(settings))
+  })
+}
+
+/** Reads the settings of the user; like pi, does without those that are missing or broken. */
+async function readSettings(path: string): Promise<JsonObject> {
+  try {
+    return JSON.parse((await readFile(path, "utf8")).replace(/^\uFEFF/, "")) as JsonObject
+  } catch {
+    return {}
+  }
+}
+
+/** What an isolated session turns off; older versions of pi reject the options that they do not know. */
+const ISOLATION_ARGS = [
+  "--no-tools",
+  "--no-session",
+  "--no-extensions",
+  "--no-mcp",
+  "--no-skills",
+  "--no-prompt-templates",
+  "--no-themes",
+  "--no-context-files",
+  "--no-approve",
+]
+
+function createArgs({
+  resume,
+  model,
+  effort,
+  permissions,
+  isolated,
+  systemPrompt,
+  nativeArgs,
+}: AdapterOptions): string[] {
   const args = ["--mode", "rpc"]
   if (resume !== undefined) args.push("--session", resume)
   if (model !== undefined) args.push("--model", model)
   if (effort !== undefined) args.push("--thinking", effort)
   // pi has no approval prompts, but it ignores the extensions and settings of a project that is not trusted.
   if (permissions === "full") args.push("--approve")
+  if (isolated) {
+    args.push(...ISOLATION_ARGS)
+    // pi reads a prompt that is the path of a file from there, and replaces an empty one with `SYSTEM.md` of the user; the line break prevents both.
+    args.push("--system-prompt", `${systemPrompt}\n`)
+    // An explicit value, even an empty one, keeps `APPEND_SYSTEM.md` of the user out.
+    args.push("--append-system-prompt", "")
+  }
   return [...args, ...nativeArgs]
 }
 
-/** pi reports a conversation that it cannot open only on stderr. */
+/** pi reports a conversation that it cannot open, and an option that it does not know, only on stderr. */
 export function explainExit(stderr: string): ExitExplanation | undefined {
+  const unknownOptions = /^Error: Unknown options?: (--.*)/m.exec(stderr)?.[1]?.split(", ") ?? []
+  const unknownOption = unknownOptions.find(name => ISOLATION_ARGS.includes(name))
+  if (unknownOption !== undefined) {
+    return {
+      code: "unsupported",
+      message: `This version of pi cannot run an isolated session: it has no '${unknownOption}'.`,
+    }
+  }
   const missing = /^(No session found matching|Session found in different project).*/m.exec(stderr)
   return missing ? { code: "session_not_found", message: missing[0] } : undefined
 }

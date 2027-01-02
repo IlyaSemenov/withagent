@@ -2,11 +2,15 @@ import { randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { parseArgs } from "node:util"
 
+import { findDirective, splitAnswers } from "../agents/directives.ts"
+
 import {
   type Conversation,
+  isOldVersion,
   loadConversation,
   playTurn,
   readMessages,
+  resolveSchema,
   writeMessage,
 } from "./conversation.ts"
 
@@ -29,12 +33,34 @@ export function runClaude(args: string[]): void {
       tools: { type: "string" },
       model: { type: "string" },
       effort: { type: "string" },
+      "setting-sources": { type: "string" },
+      "system-prompt": { type: "string" },
+      "json-schema": { type: "string" },
     },
   })
+  if (isOldVersion && values["safe-mode"]) {
+    process.stderr.write("error: unknown option '--safe-mode'\n")
+    process.exitCode = 1
+    return
+  }
+  // Without any of these, something of the user would reach the model, or the conversation would be saved.
+  const isIsolated =
+    values["safe-mode"] === true &&
+    values["setting-sources"] === "user" &&
+    values.tools === "" &&
+    values["strict-mcp-config"] === true &&
+    values["disable-slash-commands"] === true &&
+    values["no-session-persistence"] === true &&
+    process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS === "1"
   const resume = values.resume as string | undefined
   const conversation: Conversation | undefined = resume
     ? loadConversation(resume)
-    : { id: values["session-id"] as string, cwd: process.cwd(), turns: 0 }
+    : {
+        id: values["session-id"] as string,
+        cwd: process.cwd(),
+        turns: 0,
+        isolatedPrompt: isIsolated ? (values["system-prompt"] as string) : undefined,
+      }
   if (!conversation) {
     // Claude Code repeats the requested ID, though the conversation does not exist.
     const errors = [`No conversation found with session ID: ${resume}`]
@@ -66,7 +92,14 @@ export function runClaude(args: string[]): void {
   let abort: AbortController | undefined
 
   const writeResult = (result: object) =>
-    writeMessage({ type: "result", subtype: "success", is_error: false, ...session, ...result })
+    writeMessage({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      ...session,
+      session_id: process.env.FAKE_RESULT_SESSION_ID ?? conversation.id,
+      ...result,
+    })
 
   readMessages(async message => {
     if (message.type === "control_response") {
@@ -82,7 +115,8 @@ export function runClaude(args: string[]): void {
       return
     }
 
-    const prompt: string = message.message.content[0].text
+    const schema = values["json-schema"] as string | undefined
+    const prompt = resolveSchema(message.message.content[0].text, schema && JSON.parse(schema))
     const writeLifecycle = (state: string) =>
       writeMessage({ type: "command_lifecycle", command_uuid: message.uuid, state, ...session })
     writeLifecycle("queued")
@@ -111,11 +145,18 @@ export function runClaude(args: string[]): void {
     let requests = 1
     let currentMessage = -1
     const callId = `toolu_${randomUUID()}`
+    const directive = findDirective(prompt)
+    const answers =
+      values["json-schema"] !== undefined && directive?.name === "JSON"
+        ? splitAnswers(directive.argument)
+        : []
     const writeStreamEvent = (event: object) =>
       writeMessage({ type: "stream_event", event, ...session })
     const end = await playTurn(conversation, prompt, {
       signal: abort.signal,
       onText(number, text) {
+        // The model gives the answer through a tool instead.
+        if (answers.length > 0) return
         if (number !== currentMessage)
           writeStreamEvent({ type: "message_start", message: { id: `msg_${number}` } })
         currentMessage = number
@@ -155,7 +196,25 @@ export function runClaude(args: string[]): void {
       },
     })
 
-    if (end.status === "completed") {
+    if (end.status === "completed" && answers.length > 0) {
+      answers.forEach((text, number) => {
+        const id = `${callId}_${number}`
+        const input = JSON.parse(text)
+        const call = { type: "tool_use", id, name: "StructuredOutput", input }
+        writeMessage({
+          type: "assistant",
+          message: { id: `msg_${number}`, content: [call] },
+          ...session,
+        })
+        const isRejected = number < answers.length - 1
+        const content = isRejected ? "Output does not match required schema" : "Provided"
+        const result = { type: "tool_result", tool_use_id: id, content, is_error: isRejected }
+        writeMessage({ type: "user", message: { role: "user", content: [result] }, ...session })
+      })
+      const text = answers.at(-1) as string
+      writeResult({ result: text, structured_output: JSON.parse(text), usage })
+      writeLifecycle("completed")
+    } else if (end.status === "completed") {
       const text = end.messages.at(-1)
       writeMessage({
         type: "assistant",

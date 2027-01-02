@@ -40,18 +40,31 @@ export const createCodexAdapter: CreateAdapter = options => {
       const call = (method: string, params: JsonObject) => request(agentProcess, method, params)
       await call("initialize", {
         clientInfo: { name: packageJson.name, title: null, version: packageJson.version },
-        capabilities: null,
+        // The isolated threads are an experimental feature of Codex.
+        capabilities: options.isolated ? { experimentalApi: true } : null,
       })
       agentProcess.writeJson({ method: "initialized" })
       const permissions = await resolvePermissions(options, call)
-      const openedId = await openThread(options, permissions.thread, call)
+      const { id: openedId, modelProvider } = options.isolated
+        ? await openIsolatedThread(options, call)
+        : await openThread(options, permissions.thread, call)
+      // Codex only passes the schema on, and any other provider may ignore it.
+      if (options.outputSchema && modelProvider !== "openai")
+        throw new Failure(
+          "unsupported",
+          `Codex cannot enforce \`outputSchema\` with the model provider '${modelProvider}', only with OpenAI.`,
+        )
       threadId = openedId
 
       return {
         sessionId: openedId,
         startTurn(prompt, host) {
           turn = new CodexTurn(openedId, host, call, agentProcess)
-          turn.start(prompt, { ...permissions.turn, effort: options.effort })
+          turn.start(prompt, {
+            ...permissions.turn,
+            effort: options.effort,
+            outputSchema: options.outputSchema,
+          })
           return turn
         },
         requestExit: () => agentProcess.endInput(),
@@ -138,28 +151,56 @@ async function resolvePermissions(
   return { thread: {}, turn: { approvalPolicy, sandboxPolicy: sandbox, approvalsReviewer } }
 }
 
+interface OpenedThread {
+  id: string
+  modelProvider: string
+}
+
 async function openThread(
   { resume, cwd, model }: AdapterOptions,
   permissions: JsonObject,
   call: Call,
-): Promise<string> {
-  if (resume === undefined)
-    return (await call("thread/start", { cwd, model, ...permissions })).thread.id
+): Promise<OpenedThread> {
+  if (resume === undefined) {
+    const { thread, modelProvider } = await call("thread/start", { cwd, model, ...permissions })
+    return { id: thread.id, modelProvider }
+  }
   try {
-    const { thread } = await call("thread/resume", {
+    const { thread, modelProvider } = await call("thread/resume", {
       threadId: resume,
       cwd,
       model,
       excludeTurns: true,
       ...permissions,
     })
-    if (thread.id === resume) return resume
+    if (thread.id === resume) return { id: resume, modelProvider }
   } catch (error) {
     if (error instanceof RpcFailure && isMissingThread(error))
       throw new Failure("session_not_found", error.message, { cause: error })
     throw error
   }
   throw new Failure("session_not_found", `Codex opened another thread instead of '${resume}'.`)
+}
+
+/** Starts a thread that lives only in the process and has no tools, MCP servers, hooks, or inherited instructions. */
+async function openIsolatedThread(
+  { cwd, model, systemPrompt }: AdapterOptions,
+  call: Call,
+): Promise<OpenedThread> {
+  const { thread, modelProvider, isolatedDynamicTools } = await call("thread/start", {
+    cwd,
+    model,
+    ephemeral: true,
+    isolatedDynamicTools: true,
+    environments: [],
+    // Codex requires both, so that it does not take them from the configuration.
+    baseInstructions: systemPrompt,
+    developerInstructions: "",
+  })
+  // Versions before 0.179 ignore the option and start an ordinary thread.
+  if (isolatedDynamicTools !== true)
+    throw new Failure("unsupported", "This version of Codex cannot run an isolated session.")
+  return { id: thread.id, modelProvider }
 }
 
 /** Codex has no dedicated error code: -32600 stands for any invalid request. */

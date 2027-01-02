@@ -6,7 +6,14 @@ import { setImmediate } from "node:timers/promises"
 
 import type { Connection, Turn, TurnHost, TurnOutcome } from "./adapter.ts"
 import { AgentError, type AgentErrorCode, Failure, getErrorMessage } from "./error.ts"
-import { type AgentLauncher, executePrompt, openSession, type RunningAgent } from "./session.ts"
+import {
+  type AgentLauncher,
+  type createSession,
+  type execute,
+  executePrompt,
+  openSession,
+  type RunningAgent,
+} from "./session.ts"
 import type {
   AgentEvent,
   AgentName,
@@ -16,9 +23,9 @@ import type {
   SessionOptions,
   SessionState,
   TokenUsage,
-  TurnResult,
 } from "./types.ts"
 
+export type { SchemaOutput } from "./schema-output.ts"
 export type * from "./types.ts"
 
 /** Greater than any process ID of macOS and Linux, so that a signal to it reaches no process. */
@@ -83,8 +90,8 @@ export interface TestSession {
 
 /** Functions that replace `createSession` and `execute`, and a record of their sessions. */
 export interface TestAgents {
-  readonly createSession: (options: SessionOptions) => Promise<Session>
-  readonly execute: (options: ExecuteOptions) => Promise<TurnResult>
+  readonly createSession: typeof createSession
+  readonly execute: typeof execute
   /** Sessions in the order of their opening, including those of `execute`. */
   readonly sessions: readonly TestSession[]
   /** Forgets the recorded sessions. */
@@ -106,8 +113,10 @@ export function createTestAgents(behavior: TestAgentsOptions = {}): TestAgents {
     },
   }
   return {
-    createSession: options => openSession(launcher, options),
-    execute: options => executePrompt(launcher, options),
+    // The type of the answer follows from the schema, as for the real functions.
+    createSession: ((options: SessionOptions) =>
+      openSession(launcher, options)) as typeof createSession,
+    execute: ((options: ExecuteOptions) => executePrompt(launcher, options)) as typeof execute,
     sessions,
     reset() {
       sessions.length = 0

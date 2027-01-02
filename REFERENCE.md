@@ -99,7 +99,7 @@ Choose a mode in `permissions`:
   What your configuration explicitly forbids can stay forbidden.
   pi, which never asks, also trusts the settings and extensions of the project in this mode.
 
-The exported `agents` object tells what each agent supports, such as `agents.pi.permissions`.
+The exported `agents` object tells what each agent supports, such as `agents.pi.permissions`, and has a name to show to people, such as `Claude Code` in `agents.claude.title`.
 
 ### Limits of the read-only mode
 
@@ -134,6 +134,44 @@ Actions that your configuration of the agent allows by itself do not reach the h
 The automatic approval review of Codex is turned off when there is a handler.
 pi does not support this option.
 
+## Isolated sessions
+
+To use the agent as a language model, pass `isolated`, and your instructions as `systemPrompt`:
+
+```ts
+const { text } = await execute({
+  agent: "claude",
+  isolated: true,
+  systemPrompt: "Translate the text into French. Answer only with the translation.",
+  prompt: "Save changes?",
+})
+```
+
+```sh
+withagent claude --isolated --system-prompt "Translate the text into French." "Save changes?"
+```
+
+In such a session, the agent:
+
+- has no tools, so the model cannot run commands, read files, or use the network, whatever the prompt asks for;
+- ignores the instructions, memory, skills, MCP servers, hooks, extensions, and plugins of the user and the project;
+- does not save the conversation: it continues between the prompts of one session, but cannot be resumed.
+
+Your login, model, reasoning effort, and model providers are those of your configuration, as in any other session.
+If your configuration gets the credentials with a command, such as `apiKeyHelper` of Claude Code, the agent runs it.
+`resume`, `permissions`, and `onPermissionRequest` do not apply, so the call rejects them.
+An agent whose version cannot be isolated fails with `unsupported`.
+
+Some things still come from outside the call:
+
+- Claude Code, OpenCode, and pi ignore a model that is set in the configuration of the project rather than in yours.
+- The agent can tell the model facts of its own, such as the date and the working directory.
+- The policies that an organization manages on the computer still apply; OpenCode fails with `unsupported` when they add MCP servers, instructions, or plugins.
+- `nativeArgs` and `env` can turn back on what the isolation turns off.
+
+Without `systemPrompt`, the model gets no instructions.
+`systemPrompt` works only in an isolated session.
+
 ## Sessions
 
 A session runs one turn at a time; open several sessions to work in parallel.
@@ -145,7 +183,7 @@ A command can also survive if the agent crashes or `ps` is unavailable, as in so
 
 If your process dies without closing the session, even from SIGKILL, the agent is stopped too, but a command that it was running can survive.
 
-Conversations stay in the agent's own storage, so you can resume one after its session is closed.
+Conversations stay in the agent's own storage, so you can resume one after its session is closed, unless the session was [isolated](#isolated-sessions).
 
 ## Read the result
 
@@ -164,6 +202,49 @@ The input tokens include those of the prompt cache, and the output tokens includ
 
 `result.raw` holds the agent's own record of the turn, with details such as cost; its shape depends on the agent and its version.
 It is `undefined` when an extension of pi has handled the prompt without the model.
+
+### Get structured data
+
+To get data instead of prose, pass a JSON Schema as `outputSchema` to `execute` or `createSession`, and read `output`:
+
+```ts
+const { output } = await execute({
+  agent: "claude",
+  permissions: "read-only",
+  outputSchema: {
+    type: "object",
+    properties: { files: { type: "array", items: { type: "string" } } },
+    required: ["files"],
+    additionalProperties: false,
+  },
+  prompt: "Which files lack tests?",
+})
+```
+
+In the shell, pass the path of a file with the schema, and the answer is printed as JSON:
+
+```sh
+withagent claude --permissions read-only --output-schema files.schema.json "Which files lack tests?"
+```
+
+The schema applies to every answer of a session, and `text` is the same answer as JSON.
+When the agent does not give such an answer, the call fails with `invalid_output`, and the session accepts the next prompt.
+
+The agent enforces the schema, not withagent, and each agent accepts its own subset of JSON Schema, always with an object at the root:
+
+- Claude Code checks the answer and lets the model correct it a few times.
+  Each rejected answer is reported as a `warning` event.
+  It does not check `format`.
+- Codex passes the schema to OpenAI, which constrains the model.
+  OpenAI requires every property to be in `required`, and `additionalProperties: false` in every object.
+  With another model provider in your configuration, the call fails with `unsupported`, because the provider may ignore the schema.
+  If you have set `openai_base_url` in Codex, that server must enforce the schema instead.
+- OpenCode and pi cannot enforce a schema, so the call fails with `unsupported`.
+  `agents[agent].outputSchema` tells in advance whether the agent can enforce one, but not whether your provider in Codex can.
+
+In TypeScript, `output` gets its type from that of the schema: here, `{ files: string[] }`.
+Write the schema in the call, as above, or declare it `as const`, so that its type keeps the values.
+What the type of the schema does not tell, such as the target of a `$ref` or a schema from a file, is `unknown` in `output`; check it with your validation library.
 
 ## Follow the progress
 
@@ -248,7 +329,7 @@ try {
 | ------------------- | ------------------------------------------------------------------------------------------------------ |
 | `invalid_options`   | An option has a wrong value                                                                            |
 | `unsupported`       | The agent does not support an option                                                                   |
-| `agent_not_found`   | The agent's command is not found                                                                       |
+| `agent_not_found`   | The agent is not installed, or its command is not found                                                |
 | `auth_required`     | The agent is not logged in, or its credentials are wrong                                               |
 | `session_not_found` | The conversation to resume is missing, or belongs to another directory (OpenCode, pi)                  |
 | `session_mismatch`  | The agent has switched to another conversation; the session is closed                                  |
@@ -257,9 +338,10 @@ try {
 | `timeout`           | The agent did not start, the turn did not complete, or the prompt of the command did not come, in time |
 | `cancelled`         | The `signal` was aborted, or a callback threw; see `cause`                                             |
 | `protocol_error`    | withagent does not understand the agent, whose version may be too new                                  |
+| `invalid_output`    | The agent did not give an answer for the `outputSchema`                                                |
 | `agent_failed`      | The agent reported another failure or exited; see `message` and `stderr`                               |
 
-When they are known, the error also has the `sessionId` to resume, the `partialText` written before the failure, and the end of the agent's `stderr`.
+When they are known, the error also has the `sessionId` of the conversation, the `partialText` written before the failure, and the end of the agent's `stderr`.
 In a session, `stderr` covers all the turns, so it can be about an earlier one.
 
 ## Test your application
@@ -285,12 +367,13 @@ test("asks again when the review is not JSON", async () => {
 
 `respond` gets the `prompt`, its number in the session as `turn`, the `agent`, the `sessionId`, and the `options` of the session.
 It returns the text of the answer, or an object with `text` and, optionally, `usage` and `raw`.
+When the session has an `outputSchema`, return the answer as JSON; it is parsed into `output`, but not checked against the schema.
 
 `sessions` lists the sessions in the order of their opening, including those of `execute`.
 Call `reset()` to forget them when several tests share the agents.
 
-The session itself is the real one, so timeouts, cancellation, approvals, and the `permissions` that an agent supports work as usual.
-The values of `resume`, `model`, `effort`, `nativeArgs`, `executable`, and `cwd` are not checked against a real agent or your system.
+The session itself is the real one, so timeouts, cancellation, approvals, and the `permissions` and `outputSchema` that an agent supports work as usual.
+The values of `resume`, `model`, `effort`, `nativeArgs`, `executable`, and `cwd` are not checked against a real agent or your system, and neither is the model provider for an `outputSchema`.
 
 ### Test a failure
 

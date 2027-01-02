@@ -53,6 +53,16 @@ test("answers with nothing by default", async () => {
   expect(text).toBe("")
 })
 
+test("parses the answer for a schema", async () => {
+  const agents = createTestAgents({
+    respond: ({ turn }) => (turn === 1 ? '{"count":2}' : "Two"),
+  })
+  const session = await agents.createSession({ agent: "codex", outputSchema: { type: "object" } })
+  expect(await session.send("Count")).toMatchObject({ text: '{"count":2}', output: { count: 2 } })
+  await expect(session.send("Count")).rejects.toMatchObject({ code: "invalid_output" })
+  expect(session.state).toBe("idle")
+})
+
 test("gives each new conversation an ID of its own and keeps that of a resumed one", async () => {
   const agents = createTestAgents()
   const { sessionId } = await agents.execute({ agent: "codex", prompt: "Review" })
@@ -72,10 +82,12 @@ test("accepts a directory that does not exist", async () => {
   expect(agents.sessions[0]?.options.cwd).toBe("/missing/repo")
 })
 
-test("rejects permissions that the agent does not support, without opening a session", async () => {
+test("rejects options that the agent does not support, without opening a session", async () => {
   const agents = createTestAgents()
-  const opening = agents.createSession({ agent: "pi", permissions: "read-only" })
-  await expect(opening).rejects.toMatchObject({ code: "unsupported" })
+  for (const options of [{ permissions: "read-only" }, { outputSchema: {} }] as const) {
+    const opening = agents.createSession({ agent: "pi", ...options })
+    await expect(opening).rejects.toMatchObject({ code: "unsupported" })
+  }
   expect(agents.sessions).toEqual([])
 })
 

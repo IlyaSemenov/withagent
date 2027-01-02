@@ -18,6 +18,17 @@ test("recognizes a conversation that pi cannot open", () => {
   expect(explainExit("Error: Unknown option: --x")).toBeUndefined()
 })
 
+test("recognizes a version without isolation support", () => {
+  expect(explainExit("Error: Unknown option: --no-mcp\n")).toEqual({
+    code: "unsupported",
+    message: "This version of pi cannot run an isolated session: it has no '--no-mcp'.",
+  })
+})
+
+test("recognizes a version that lacks several options of the isolation", () => {
+  expect(explainExit("Error: Unknown options: --own, --no-mcp\n")?.code).toBe("unsupported")
+})
+
 test("recognizes wrong credentials", () => {
   expect(
     ["401: {}", '401 {"type":"error"}', "No API key found for deepseek."].map(

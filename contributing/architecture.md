@@ -1,7 +1,7 @@
 # Architecture
 
 withagent runs the command of an agent as a child process, speaks the agent's machine protocol with it, and exposes the same session API for every agent.
-Decisions weigh the alternatives to [one options object](decisions/api/one-options-object.md), [the permission modes](decisions/api/permission-modes.md), and [progress through a callback](decisions/api/progress-through-a-callback.md).
+Decisions weigh the alternatives to [one options object](decisions/api/one-options-object.md), [the permission modes](decisions/api/permission-modes.md), [isolated sessions](decisions/api/isolated-sessions.md), [structured output](decisions/api/structured-output.md), and [progress through a callback](decisions/api/progress-through-a-callback.md).
 
 ## Layers
 
@@ -18,9 +18,9 @@ The interface between the session, the launcher, and the adapters is `src/adapte
 
 To add an agent:
 
-1. Add its name to `AgentName` in `src/types.ts` and its capabilities to `src/agents.ts`.
+1. Add its name to `AgentName` in `src/types.ts` and its title and capabilities to `src/agents.ts`.
 2. Implement `CreateAdapter` in `src/adapters/`, register it in `src/agent-launcher.ts`, and describe its protocol in `contributing/architecture/agent-protocols/`.
-3. Add its fake to `tests/fake-agent/`, register the fake in `main.ts` there, and add the setup of the real agent to `tests/agents/real.agent-test.ts`.
+3. Add its fake to `tests/fake-agent/`, register the fake in `main.ts` there, and add the setup of the real agent to `tests/agents/real-agents.ts` and its configuration to `tests/agents/isolation.agent-test.ts`.
 4. Add it wherever the [user documentation](conventions/documentation/user-documentation.md) lists or compares the agents.
 
 ## Session
@@ -40,6 +40,23 @@ To add an agent:
 - An adapter must answer every question of the agent, such as an approval request or a dialog, because the agent waits for the answer.
   Run the asynchronous handling of a message through `AgentProcess.failOnError`, which stops the agent when the answer cannot be delivered.
   The session decides on approvals; an adapter declines the questions that only a person can answer.
+
+### Isolation
+
+An isolated session must not run tools, load the instructions or extensions of the user and the project, or save the conversation.
+It must keep the login, the model, the reasoning effort, and the model providers of the user, so that it differs from an ordinary session only in what the isolation is for.
+The commands by which the user gets credentials, such as `apiKeyHelper` of Claude Code, are a part of the login.
+
+- An adapter must fail with `unsupported` unless the agent confirms the isolation or refuses to start without it; an agent that may ignore an option needs a check of its version or of its reply.
+- An adapter must keep the agent from interpreting the prompt and the system prompt, such as running a command in them or reading a file that they name.
+- `tests/agents/isolation.agent-test.ts` plants words and commands in the configuration of the installed agents, and checks that an ordinary session meets them and an isolated one does not.
+  When an agent gets a new source of instructions or extensions, add it there.
+
+### Structured output
+
+An adapter passes `outputSchema` to the agent, which must enforce it, and returns the answer as JSON in `text`; the session parses it into `output`.
+The means by which the agent gets the answer, such as a tool, must not appear in the events as a tool call.
+An adapter of an agent that can complete a turn without checking the answer must fail such a turn with `invalid_output`, and a session in which nothing would check it, such as because of the model provider, with `unsupported`.
 
 ### Stopping a turn
 
@@ -66,6 +83,8 @@ For the other reasons:
   A process that has left both the group and the tree before that, such as a daemon, can survive.
   Commands in groups of their own can also survive when the agent crashes or `ps` is unavailable: minimal containers may lack it, and sandboxes of macOS forbid it.
   The process group of the agent gets the signals in any case.
+- An adapter that needs temporary files for the process creates them with `createTemporaryDirectory` and removes them in `dispose`, which the launcher calls once the process is gone or has failed to start.
+  They stay when the host dies.
 - A watchdog runs `/bin/sh` and waits for the end of its input.
   When the host dies without a chance to clean up, the watchdog kills the process group of the agent.
   When it cannot start, the agent is stopped and the session does not open.

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { mkdtemp, realpath, rm } from "node:fs/promises"
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -108,6 +108,18 @@ describe("output", () => {
     expect(
       (await runCli(["claude", "--resume", result.sessionId, directives.say("two")])).stdout,
     ).toBe("answer #2 two\n")
+  })
+
+  test.concurrent("is the answer for the schema of a file", async () => {
+    await writeFile(join(directory, "schema.json"), JSON.stringify({ type: "object" }))
+    const args = ["codex", "--isolated", "--output-schema", "schema.json"]
+    const prompt = directives.json({ count: 2 })
+    expect((await runCli([...args, prompt])).stdout).toBe('{"count":2}\n')
+    expect(JSON.parse((await runCli([...args, "--json", prompt])).stdout)).toMatchObject({
+      ok: true,
+      text: '{"count":2}',
+      output: { count: 2 },
+    })
   })
 
   test.concurrent("is a stream of events with --jsonl", async () => {
@@ -236,7 +248,17 @@ describe("exit", () => {
     ]) {
       expect((await runCli(args)).exitCode).toBe(2)
     }
-    expect((await runCli(["pi", "--permissions", "read-only", "hello"])).exitCode).toBe(2)
+    for (const args of [
+      ["pi", "--permissions", "read-only"],
+      ["pi", "--system-prompt", "Translate."],
+    ]) {
+      expect((await runCli([...args, "hello"])).exitCode).toBe(2)
+    }
+    const { exitCode, stderr } = await runCli(["codex", "--output-schema", "missing.json", "hello"])
+    expect([exitCode, stderr]).toEqual([
+      2,
+      expect.stringContaining("Cannot read the schema from 'missing.json'"),
+    ])
   }, 15_000)
 })
 
@@ -246,6 +268,11 @@ test.concurrent("reports a missing executable passed with --executable", async (
     1,
     expect.stringContaining("Command '/missing/pi' is not found"),
   ])
+})
+
+test.concurrent("isolates the session with --isolated", async () => {
+  const args = ["pi", "--isolated", "--system-prompt", "CANARY_PROMPT", directives.context]
+  expect((await runCli(args)).stdout).toBe("tools: none; canaries: CANARY_PROMPT\n")
 })
 
 test.concurrent("passes arguments after -- to the agent", async () => {

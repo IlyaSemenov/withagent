@@ -30,7 +30,8 @@ const SURVIVORS_EXIT_MS = 500
 export interface AgentCommand {
   command: string
   args: readonly string[]
-  env?: Record<string, string>
+  /** Environment variables that the caller cannot override; `undefined` removes one. */
+  env?: Record<string, string | undefined>
 }
 
 /**
@@ -241,11 +242,7 @@ export class AgentProcess {
 
 function createStartFailure(command: string, error: unknown): Failure {
   return (error as NodeJS.ErrnoException).code === "ENOENT"
-    ? new Failure(
-        "agent_not_found",
-        `Command '${command}' is not found. Install the agent, add it to PATH, or pass its path as \`executable\`.`,
-        { cause: error },
-      )
+    ? new Failure("agent_not_found", `Command '${command}' is not found.`, { cause: error })
     : new Failure(
         "agent_failed",
         `Command '${command}' failed to start: ${getErrorMessage(error)}`,

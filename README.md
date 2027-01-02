@@ -28,7 +28,7 @@ withagent runs on Node.js 22.18 or newer and Bun 1.5 or newer, on macOS and Linu
 The package is ESM only, and its types require TypeScript 6.0 or newer.
 
 Install the agents separately, and log in to them; withagent finds `claude`, `codex`, `opencode`, and `pi` in `PATH`.
-It is tested with Claude Code 2.1.354, Codex 0.179.0, OpenCode 1.18.34, and pi 1.11.0.
+It is tested with Claude Code 2.1.358, Codex 0.180.0, OpenCode 1.19.6, and pi 1.11.0.
 
 ## In the shell
 
@@ -96,13 +96,54 @@ Pass `permissions` to change that:
 - `full`: the agent does not ask for approval.
   pi also trusts the settings and extensions of the project, so do not use it in a project that you do not trust.
 
+## Structured requests
+
+To use the agent as a language model, such as to translate or classify texts in a tool of your own, isolate the session and describe the answer with a JSON Schema:
+
+```ts
+const { output } = await execute({
+  agent: "codex",
+  isolated: true,
+  systemPrompt: "Classify the support request.",
+  outputSchema: {
+    type: "object",
+    properties: { topic: { type: "string", enum: ["billing", "bug", "other"] } },
+    required: ["topic"],
+    additionalProperties: false,
+  },
+  prompt: "I was charged twice.",
+})
+// output.topic: "billing" | "bug" | "other"
+```
+
+An `isolated` agent uses your login and your usual model, but has no tools, ignores your instructions and extensions, and does not save the conversation.
+
+Such requests often do not need the model that you use for coding.
+Try a simpler one with a low reasoning effort, which can be faster and cheaper:
+
+```ts
+const { text } = await execute({
+  agent: "claude",
+  model: "sonnet",
+  effort: "low",
+  isolated: true,
+  systemPrompt: "Translate the text into French.",
+  prompt: "Save changes?",
+})
+```
+
+Only Claude Code and Codex support `outputSchema`.
+Each of the two options, `isolated` and `outputSchema`, also works without the other.
+
 ## Reference
 
 - [Command](REFERENCE.md#command): input, JSON output, and exit codes.
 - [Agent options](REFERENCE.md#agent-options): the model, the reasoning effort, the executable, and native arguments.
 - [Permissions](REFERENCE.md#permissions): the limits of each mode and approval in code.
+- [Isolated sessions](REFERENCE.md#isolated-sessions): what stays from your configuration, and what the agent still tells the model.
 - [Sessions](REFERENCE.md#sessions): parallel work and what stops with the agent.
 - [Result](REFERENCE.md#read-the-result): the answer, token usage, and the agent's own record.
+- [Structured data](REFERENCE.md#get-structured-data): which schemas work and who enforces them.
 - [Progress](REFERENCE.md#follow-the-progress): messages and tool calls while the agent works.
 - [Timeouts and cancellation](REFERENCE.md#stop-a-turn).
 - [Errors](REFERENCE.md#handle-errors).

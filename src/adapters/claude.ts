@@ -4,6 +4,7 @@ import type {
   AdapterOptions,
   Connection,
   CreateAdapter,
+  ExitExplanation,
   Turn,
   TurnHost,
   TurnOutcome,
@@ -14,6 +15,23 @@ import type { AgentProcess } from "../process/agent-process.ts"
 
 const UUID = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i
 const INITIALIZE_ID = "initialize"
+/** The tool through which the model gives an answer for a schema. */
+const OUTPUT_TOOL = "StructuredOutput"
+
+/** What an isolated session turns off. */
+const ISOLATION_ARGS = [
+  // Leaves out instructions, memory, skills, plugins, hooks, and MCP servers; versions that do not know it refuse to start.
+  "--safe-mode",
+  // The settings of the user have the model and can have the login; the safe mode ignores the rest of them, except for the language.
+  "--setting-sources=user",
+  `--settings=${JSON.stringify({ language: "" })}`,
+  "--strict-mcp-config",
+  "--disable-slash-commands",
+  "--tools=",
+  "--no-session-persistence",
+  // Without a name, Claude Code would ask a model for one, which costs tokens and sends it the prompt once more.
+  "--name=withagent",
+]
 
 /** Drives `claude -p` over its stream-json protocol, one process per session. */
 export const createClaudeAdapter: CreateAdapter = options => {
@@ -27,7 +45,12 @@ export const createClaudeAdapter: CreateAdapter = options => {
   let turn: ClaudeTurn | undefined
 
   return {
-    command: { command: "claude", args: createArgs(options, sessionId) },
+    command: {
+      command: "claude",
+      args: createArgs(options, sessionId),
+      // Even without tools, Claude Code would replace `@path` in the prompt with the content of the file.
+      ...(options.isolated && { env: { CLAUDE_CODE_DISABLE_ATTACHMENTS: "1" } }),
+    },
 
     async connect(agentProcess): Promise<Connection> {
       // Claude Code reports a missing conversation in reply to this request, before it gets a prompt.
@@ -40,8 +63,9 @@ export const createClaudeAdapter: CreateAdapter = options => {
       return {
         sessionId,
         startTurn(prompt, host) {
-          turn = new ClaudeTurn(agentProcess, host)
-          turn.start(prompt)
+          turn = new ClaudeTurn(agentProcess, sessionId, host, options.outputSchema !== undefined)
+          // Claude Code answers a prompt that starts with one of its commands itself, without the model.
+          turn.start(options.isolated && prompt.startsWith("/") ? `\n${prompt}` : prompt)
           return turn
         },
         requestExit: () => agentProcess.endInput(),
@@ -63,11 +87,39 @@ export const createClaudeAdapter: CreateAdapter = options => {
         started.reject(createResultFailure(message))
       }
     },
+
+    explainExit,
   }
 }
 
+/** Claude Code reports an option that it does not know, and a schema that it does not accept, only on stderr. */
+export function explainExit(stderr: string): ExitExplanation | undefined {
+  if (/^error: unknown option '--safe-mode'/m.test(stderr))
+    return {
+      code: "unsupported",
+      message: "This version of Claude Code cannot run an isolated session: update it.",
+    }
+  const reason = /^Error: --json-schema is not a valid JSON Schema: (.*)/m.exec(stderr)?.[1]
+  return reason === undefined
+    ? undefined
+    : {
+        code: "invalid_options",
+        message: `Claude Code does not accept \`outputSchema\`: ${reason}`,
+      }
+}
+
 function createArgs(
-  { resume, model, effort, permissions, cwd, nativeArgs }: AdapterOptions,
+  {
+    resume,
+    model,
+    effort,
+    permissions,
+    outputSchema,
+    isolated,
+    systemPrompt,
+    cwd,
+    nativeArgs,
+  }: AdapterOptions,
   sessionId: string,
 ): string[] {
   const args = [
@@ -101,6 +153,8 @@ function createArgs(
       JSON.stringify({ sandbox }),
     )
   }
+  if (outputSchema) args.push(`--json-schema=${JSON.stringify(outputSchema)}`)
+  if (isolated) args.push(...ISOLATION_ARGS, `--system-prompt=${systemPrompt}`)
   return [...args, ...nativeArgs]
 }
 
@@ -154,16 +208,27 @@ class ClaudeTurn implements Turn {
   readonly outcome: Promise<TurnOutcome>
   readonly #settle: PromiseWithResolvers<TurnOutcome>
   readonly #process: AgentProcess
+  readonly #sessionId: string
   readonly #id = randomUUID()
+  readonly #hasOutputSchema: boolean
   readonly #toolNames = new Map<string, string>()
+  /** Calls of the tool for structured answers, which are answers rather than actions. */
+  readonly #answerCalls = new Set<string>()
   readonly #streamedMessages = new Set<string>()
   #streamingMessage = ""
   #isStarted = false
   #isInterrupted = false
   #hasAuthError = false
 
-  constructor(agentProcess: AgentProcess, host: TurnHost) {
+  constructor(
+    agentProcess: AgentProcess,
+    sessionId: string,
+    host: TurnHost,
+    hasOutputSchema: boolean,
+  ) {
     this.host = host
+    this.#sessionId = sessionId
+    this.#hasOutputSchema = hasOutputSchema
     this.#process = agentProcess
     this.#settle = Promise.withResolvers()
     this.outcome = this.#settle.promise
@@ -248,7 +313,11 @@ class ClaudeTurn implements Turn {
   #onAssistantMessage(message: JsonObject): void {
     const { id, content } = message.message
     for (const block of content) {
-      if (block.type === "tool_use") {
+      if (block.type === "tool_use" && this.#hasOutputSchema && block.name === OUTPUT_TOOL) {
+        this.#answerCalls.add(block.id)
+        const text = JSON.stringify(block.input)
+        this.host.emit({ type: "text", messageId: block.id, text, raw: message })
+      } else if (block.type === "tool_use") {
         this.#toolNames.set(block.id, block.name)
         this.host.emit({
           type: "tool_start",
@@ -272,6 +341,16 @@ class ClaudeTurn implements Turn {
     if (!Array.isArray(content)) return
     for (const block of content) {
       if (block.type !== "tool_result") continue
+      if (this.#answerCalls.has(block.tool_use_id)) {
+        // The model gets the error and answers again.
+        if (block.is_error)
+          this.host.emit({
+            type: "warning",
+            message: `Claude Code rejected an answer: ${readText(block.content)}`,
+            raw: message,
+          })
+        continue
+      }
       this.host.emit({
         type: "tool_end",
         callId: block.tool_use_id,
@@ -288,11 +367,23 @@ class ClaudeTurn implements Turn {
       this.#fail(createResultFailure(message, this.#hasAuthError))
       return
     }
+    // The model can end the turn with plain text, which Claude Code does not check against the schema.
+    // In another conversation, the session reports the mismatch instead.
+    const hasOutput = message.structured_output !== undefined
+    if (this.#hasOutputSchema && !hasOutput && message.session_id === this.#sessionId) {
+      this.#fail(
+        new Failure(
+          "invalid_output",
+          "Claude Code ended the turn without an answer for the schema.",
+        ),
+      )
+      return
+    }
     const { usage } = message
     this.#settle.resolve({
       status: "completed",
       sessionId: message.session_id,
-      text: message.result ?? "",
+      text: hasOutput ? JSON.stringify(message.structured_output) : (message.result ?? ""),
       usage: usage && {
         inputTokens:
           usage.input_tokens +
@@ -310,6 +401,12 @@ class ClaudeTurn implements Turn {
   }
 }
 
+function readText(content: string | readonly JsonObject[] | undefined): string {
+  return typeof content === "string"
+    ? content
+    : (content ?? []).map(({ text }) => text ?? "").join("")
+}
+
 /** Classifies a failed result; `hasAuthError` tells that a message of the turn reported an authentication error. */
 export function createResultFailure(result: JsonObject, hasAuthError = false): Failure {
   const message = String(
@@ -322,6 +419,8 @@ export function createResultFailure(result: JsonObject, hasAuthError = false): F
   ) {
     return new Failure("session_not_found", message)
   }
+  if (result.subtype === "error_max_structured_output_retries")
+    return new Failure("invalid_output", message)
   if (hasAuthError || result.api_error_status === 401) return new Failure("auth_required", message)
   return new Failure("agent_failed", message)
 }
