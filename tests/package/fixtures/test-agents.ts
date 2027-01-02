@@ -1,8 +1,12 @@
 // A test helper of a consumer; it imports only the testing entry point, so its declarations fail if that does not export a type.
 
-import { createTestAgents } from "withagent/testing"
+import { createTestAgents, serveTestAgents } from "withagent/testing"
 
 export const testAgents = createTestAgents({ respond: ({ prompt }) => `Answer to ${prompt}` })
+
+export function startTestServer() {
+  return serveTestAgents({ respond: ({ prompt }) => `Answer to ${prompt}` })
+}
 
 export function openTestReviewer() {
   return testAgents.createSession({ agent: "codex", permissions: "read-only" })

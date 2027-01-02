@@ -15,3 +15,4 @@
 ## Testing
 
 - [Package tests on the sources](decisions/testing/package-tests-on-sources.md): the tests resolve the package name to `src/`, and a package test of its own checks the packed package as a consumer installs it, rather than running every test on the built package.
+- [Test agents of another process](decisions/testing/test-agents-of-a-process.md): an environment variable that connects the package to the test rather than fake commands of the agents in `PATH`.

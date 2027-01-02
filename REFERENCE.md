@@ -427,3 +427,32 @@ const agents = createTestAgents({
     }),
 })
 ```
+
+### Test a command or a server
+
+To test a program that runs in a process of its own, such as a command or a development server, start the agents with `serveTestAgents()` and add `env` to the environment of the program:
+
+```ts
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
+import { serveTestAgents } from "withagent/testing"
+
+test("prints the review", async () => {
+  await using agents = await serveTestAgents({ respond: () => "Looks good!" })
+
+  const { stdout } = await promisify(execFile)("node", ["review.js"], {
+    env: { ...process.env, ...agents.env },
+  })
+
+  expect(stdout).toContain("Looks good!")
+  expect(agents.sessions[0]?.state).toBe("closed")
+})
+```
+
+With these variables, every call of withagent in the program gets its answers from `respond`, and so does the `withagent` command.
+The options of `serveTestAgents`, `sessions`, and `reset()` are those of `createTestAgents`.
+
+- Start the program asynchronously, such as with `execFile` rather than `execFileSync`: the answers come from the process of the test.
+- If the program exits without closing its sessions, such as after `SIGKILL` or `process.exit()`, call `agents.close()` before you check `sessions`.
+- The processes exchange JSON: `raw` and events must fit in it, the `options` in `sessions` lack `signal` and `onPermissionRequest`, which still work in the program, and an error from `respond` loses its `cause`.
+- After `close()`, calls in the program fail; they never start a real agent.

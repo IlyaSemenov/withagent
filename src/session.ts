@@ -6,6 +6,8 @@ import { agentLauncher } from "./agent-launcher.ts"
 import { agents } from "./agents.ts"
 import { AgentError, type AgentErrorDetails, Failure, getErrorMessage } from "./error.ts"
 import type { SchemaOutput } from "./schema-output.ts"
+import { TEST_AGENTS_VARIABLE } from "./testing/channel.ts"
+import { createRemoteLauncher } from "./testing/remote-launcher.ts"
 import type {
   AgentEvent,
   AgentName,
@@ -76,7 +78,7 @@ export function createSession<const Schema extends object>(
 ): Promise<Session<SchemaOutput<Schema>>>
 export function createSession(options: SessionOptions): Promise<Session>
 export function createSession(options: SessionOptions): Promise<Session> {
-  return openSession(agentLauncher, options)
+  return openSession(selectLauncher(), options)
 }
 
 /** Runs one prompt and stops the agent. */
@@ -85,7 +87,15 @@ export function execute<const Schema extends object>(
 ): Promise<TurnResult<SchemaOutput<Schema>>>
 export function execute(options: ExecuteOptions): Promise<TurnResult>
 export function execute(options: ExecuteOptions): Promise<TurnResult> {
-  return executePrompt(agentLauncher, options)
+  return executePrompt(selectLauncher(), options)
+}
+
+// contributing/decisions/testing/test-agents-of-a-process.md weighs fake commands against this variable.
+/** Lets a test play the agents of an application that runs in a process of its own. */
+function selectLauncher(): AgentLauncher {
+  const port = process.env[TEST_AGENTS_VARIABLE]
+  // Even a wrong value, such as an empty one, comes from a test, which must not start a real agent.
+  return port === undefined ? agentLauncher : createRemoteLauncher(port)
 }
 
 /** Implements `createSession` for any launcher. */

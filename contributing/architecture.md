@@ -10,6 +10,8 @@ Decisions weigh the alternatives to [one options object](decisions/api/one-optio
   `execute` opens a session, sends one prompt, and closes the session, so that both calls share all behavior.
 - `src/agent-launcher.ts` checks the working directory, starts the process of an agent, and connects it to its adapter.
 - `src/testing.ts` is the entry point `withagent/testing`: it implements `AgentLauncher` with callbacks of a test, so it shares the session logic and skips the checks of the adapters.
+  `src/testing/` holds the simulated agent, and the server and the launcher that connect it to an application in another process: `createSession` and `execute` use this launcher instead of `src/agent-launcher.ts` while the variable `WITHAGENT_TEST_AGENTS` is set.
+  Both sides of the connection are in `src/testing/channel.ts`; the package promises no compatibility between its versions there.
 - `src/adapters/` holds an adapter for each agent, which knows its command line and protocol and nothing about deadlines, callbacks, or other agents.
 - `src/process/` starts the process, splits its output into lines, and stops the process with what it started, as far as it can be found.
 

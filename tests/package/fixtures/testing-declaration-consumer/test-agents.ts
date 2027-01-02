@@ -7,6 +7,7 @@ import {
   openTestReviewer,
   runTestCount,
   runTestReview,
+  startTestServer,
   testAgents,
 } from "../declarations/test-agents.js"
 
@@ -17,8 +18,17 @@ export async function run() {
   await using session = await openTestReviewer()
   const { text } = await session.send("Continue.")
   const { usage } = await runTestReview()
+  await using server = await startTestServer()
+  const port: string | undefined = Object.values(server.env)[0]
   const counts: number[] = (await runTestCount()).output
-  return [text, usage?.inputTokens, counts, getPermissions() === "read-only"]
+  return [
+    text,
+    usage?.inputTokens,
+    counts,
+    port,
+    server.sessions[0]?.state,
+    getPermissions() === "read-only",
+  ]
 }
 
 // @ts-expect-error The agent is unknown.
